@@ -16,6 +16,7 @@ MAIN_LOSSES = ("softplus", "infonce", "hybrid")
 LOSS_AVERAGING = ("per_entry", "per_query")
 PROTEIN_GROUPS = ("saprot", "esm2")
 AMP_MODES = ("fp16", "bf16", "none")
+TRAIN_LIBRARIES = ("train_val", "train_only")
 
 
 @dataclass
@@ -69,6 +70,23 @@ class TrainConfig:
     cluster_sample_clusters: int = 256  # non-singleton clusters per step
     cluster_sample_per_cluster: int = 4  # cap; small clusters take all members
     cluster_sample_singletons: int = 64  # singleton enzymes, negative-only
+    # Training candidate library (2026-12-10 diagnosis): train_val = baseline
+    # (val entries are training negatives unless enzyme-positive);
+    # train_only excludes val entries from training entirely. Evaluation
+    # library is always train+val (deployment library).
+    train_library: str = "train_val"   # train_val | train_only
+    # Same-cluster hard-negative multiplier in main loss negative LSE
+    # (weighted logsumexp: hard negatives get +tau*log(weight) logit).
+    hard_negative_weight: float = 1.0
+    # Curriculum by query difficulty (1 - nearest other-train DNA identity,
+    # same role): epochs 1..easy_epochs sample (with replacement, same
+    # steps/epoch) from easiest easy_quantile fraction; next relax_epochs
+    # linearly relax quantile to 1.0; then all queries.
+    curriculum: bool = False
+    curriculum_easy_epochs: int = 10
+    curriculum_relax_epochs: int = 10
+    curriculum_easy_quantile: float = 0.5
+    curriculum_easy_mix: float = 1.0   # fraction sampled from easy pool; rest from all queries (mixed sampling)
 
     # --- optimisation ---
     batch_size: int = 1024
@@ -100,7 +118,9 @@ class TrainConfig:
     # CLI path, which loads the best_primary checkpoint.
     log_every_steps: int = 10
     grad_norm_every_steps: int = 10
-    resume: str = ""                   # path to last.pt to resume from
+    resume: str = ""                   # full resume (opt/sched/RNG) from last.pt
+    init_from: str = ""                # weights-only init; fresh opt/schedule
+    export_per_query: bool = True      # val per-query npz each eval
     device: str = ""                   # empty = cuda if available else cpu
 
     def validate(self) -> "TrainConfig":
@@ -109,6 +129,7 @@ class TrainConfig:
             ("dna_pooling", POOLING_DNA), ("fusion", FUSIONS),
             ("main_loss", MAIN_LOSSES), ("amp", AMP_MODES),
             ("loss_averaging", LOSS_AVERAGING),
+            ("train_library", TRAIN_LIBRARIES),
         ]
         for name, allowed in checks:
             if getattr(self, name) not in allowed:
@@ -127,6 +148,16 @@ class TrainConfig:
                      "space_every_epochs", "epochs", "batch_size"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1")
+        if self.hard_negative_weight < 1.0:
+            raise ValueError("hard_negative_weight must be >= 1.0")
+        if not 0.0 < self.curriculum_easy_quantile <= 1.0:
+            raise ValueError("curriculum_easy_quantile must be in (0,1]")
+        if not 0.0 <= self.curriculum_easy_mix <= 1.0:
+            raise ValueError("curriculum_easy_mix must be in [0,1]")
+        if self.curriculum_easy_epochs < 0 or self.curriculum_relax_epochs < 0:
+            raise ValueError("curriculum stage epochs must be >= 0")
+        if self.resume and self.init_from:
+            raise ValueError("resume and init_from are mutually exclusive")
         return self
 
     @property

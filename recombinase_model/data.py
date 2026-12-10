@@ -80,6 +80,47 @@ def read_clusters(path: str) -> dict[str, str]:
     return out
 
 
+def nearest_identity(query_seqs: list[str], ref_seqs: list[str],
+                     exclude_identical: bool = False) -> np.ndarray:
+    """Max aligned identity of each query to reference seqs (50 bp).
+
+    One-hot matmul (BLAS): exact for ACGT; ambiguous/N positions match
+    nothing. With exclude_identical, a query present verbatim in the
+    reference gets its nearest *other* sequence (curriculum difficulty
+    must not be trivially 1.0 for every train query).
+    """
+    ref = sorted(set(ref_seqs))
+    if not query_seqs:
+        return np.zeros(0, dtype=np.float32)
+    if not ref:
+        return np.zeros(len(query_seqs), dtype=np.float32)
+    base_idx = {"A": 0, "C": 1, "G": 2, "T": 3, "U": 3}
+
+    def onehot(seqs):
+        arr = np.frombuffer("".join(s[:50].ljust(50, "N") for s in seqs)
+                            .encode("ascii", "replace"),
+                            dtype=np.uint8).reshape(len(seqs), 50)
+        out = np.zeros((len(seqs), 200), dtype=np.float32)
+        for base, bi in base_idx.items():
+            mask = arr == ord(base)
+            rows, cols = np.nonzero(mask)
+            out[rows, cols * 4 + bi] = 1.0
+        return out
+
+    ref_oh = onehot(ref)
+    ref_set = set(ref)
+    out = np.zeros(len(query_seqs), dtype=np.float32)
+    for i in range(0, len(query_seqs), 512):
+        chunk = query_seqs[i:i + 512]
+        sim = onehot(chunk) @ ref_oh.T / 50.0
+        if exclude_identical:
+            for r, s in enumerate(chunk):
+                if s in ref_set:
+                    sim[r, sim[r] >= 0.999] = -1.0
+        out[i:i + len(chunk)] = sim.max(axis=1)
+    return np.clip(out, 0.0, 1.0)
+
+
 def load_embeddings(path: str, pooling: str) -> tuple[list[str], torch.Tensor]:
     """Return (enzyme_ids, fp16 tensor [n_enzymes, input_dim])."""
     z = np.load(path)
@@ -119,6 +160,10 @@ class QuerySet:
     masked_entries: list[list[int]]  # correct-role entries with partner == query
     sources: list[str]             # primary source category per query
     pos_enzymes: list[list[int]]   # embedding-enzyme indices of positives
+    # Diagnosis/curriculum metadata (2026-12-10), filled by build_dataset:
+    nearest_identity: np.ndarray = None   # max identity to train DNA, same role
+    enzyme_visible: np.ndarray = None     # any positive enzyme has train entry
+    cluster_size: np.ndarray = None       # max pos-enzyme cluster size (global)
 
     def __len__(self) -> int:
         return len(self.seqs)
@@ -249,6 +294,34 @@ def build_dataset(rows: list[dict], enzyme_ids: list[str],
             covered = sum(1 for e in pos_entries if e)
             stats[f"{split}_positive_in_library_frac"] = (
                 covered / len(seqs) if seqs else 0.0)
+
+    # Per-query diagnosis/curriculum metadata.
+    train_ref = {ROLE_P: [r["attP_seq_50"] for r in rows
+                          if r["split"] == "train"],
+                 ROLE_B: [r["attB_seq_50"] for r in rows
+                          if r["split"] == "train"]}
+    train_entry_enzymes = {int(e) for e, r in zip(
+        entry_enzyme.tolist(), lib_rows) if r["split"] == "train"}
+    from collections import Counter as _Counter
+    cluster_sizes = _Counter(clusters.get(e, "") for e in enzyme_ids)
+    for split, qs in queries.items():
+        ident = np.zeros(len(qs), dtype=np.float32)
+        for role in (ROLE_P, ROLE_B):
+            idx = [i for i, r in enumerate(qs.role.tolist()) if r == role]
+            if idx:
+                ident[idx] = nearest_identity(
+                    [qs.seqs[i] for i in idx], train_ref[role],
+                    exclude_identical=(split == "train"))
+        qs.nearest_identity = ident
+        qs.enzyme_visible = np.array(
+            [any(e in train_entry_enzymes for e in pos)
+             for pos in qs.pos_enzymes], dtype=bool)
+        qs.cluster_size = np.array(
+            [max((cluster_sizes[clusters.get(enzyme_ids[e], "")]
+                  for e in pos), default=0) for pos in qs.pos_enzymes],
+            dtype=np.int64)
+    stats["train_library_entries"] = sum(
+        1 for r in lib_rows if r["split"] == "train")
 
     split_enzymes = {
         split: sorted({enz_idx[r["enzyme_id"]] for r in rows

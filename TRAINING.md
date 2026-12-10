@@ -133,6 +133,24 @@ bf16 on T4 measured 612 s/step vs 4 s/step fp16), `chunk_size=4096`,
   count/cluster size/nearest-train identity), train/val space metrics.
 - No-match: per-query max score + role margin saved to npz for threshold
   calibration (post-hoc; not part of training losses).
+- 2026-12-10 experiments (LSR/PASTE gap diagnosis): `train_library=
+  train_only` excludes val entries from the TRAINING candidate library
+  (evaluation library stays train+val); `hard_negative_weight=w` counts
+  same-cluster negative entries w times in the main-loss negative LSE
+  (logit shift tau*log w; softplus/InfoNCE/hybrid alike); `curriculum=
+  true` gates train queries by difficulty = 1 - nearest other-train DNA
+  identity (same role): epochs 1-10 mixed sampling with replacement
+  (`curriculum_easy_mix=0.5` of each epoch from the easiest
+  `curriculum_easy_quantile=0.5` pool, rest from all queries, step count
+  unchanged), epochs 11-20 linearly relax to all queries, then plain
+  shuffle (independent RNG stream, per-query exposure counts logged);
+  `init_from=<ckpt>` loads weights only with fresh
+  optimizer/LR schedule for continue-training (distinct from `resume`).
+  Val evaluation also reports `hit@100_visible` (positive enzyme has a
+  train entry; deployment-like subset), `hit@100_unseen`,
+  `cluster_hit@100`, and exports `val_per_query_epoch<N>.npz` /
+  `val_per_query_best.npz` (best rank, hit, source, role, visibility,
+  nearest identity, cluster size, scores).
 
 ## Tests
 
@@ -140,7 +158,7 @@ bf16 on T4 measured 612 s/step vs 4 s/step fp16), `chunk_size=4096`,
 python -m unittest discover -s tests -v
 ```
 
-CPU synthetic tests (29) cover data positive/masking logic, loss shapes
+CPU synthetic tests (35) cover data positive/masking logic, loss shapes
 and masking, hand-computed ranking metrics, space metrics, config
 overrides, a full train step + eval + fit on a tiny library, construction
 of every model variant (fusion x pooling x shared_dim), regression tests
@@ -151,4 +169,7 @@ RNG-restoring resume, empty cluster-label guard), and the 2026-12-09 user
 decisions (loss averaging both modes hand-computed, early stopping +
 eval-frequency, train-only space sampling, matrix-only weight decay,
 independent RNG streams, fusion=none skipping the partner CNN,
-fusion_dropout switch, unified role-metric denominator).
+fusion_dropout switch, unified role-metric denominator), and the
+2026-12-10 experiment switches (train_only library, hard-negative
+weighting, curriculum easy pool/relaxation, nearest-identity
+self-exclusion, init_from weights-only continue-training).

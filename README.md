@@ -52,7 +52,21 @@ fusion, softplus main loss + role/uniformity/cluster losses, batch 1024,
 fp16 on T4, 30 epochs) validated on Kaggle 2026-12-10
 (`zldeng275132/recombinase-train-baseline`): val hit@100 29.41%,
 hit@10 7.31%, MRR 0.051, role accuracy 67.8%. Stratified hit@100:
-LSR-predicted rows 45.5% vs PASTE-predicted rows 4.7%.
+LSR-predicted rows 45.5% vs PASTE-predicted rows 4.7%. ESM-2 650M
+control group tied SaProt (hit@100 29.77%), so the bottleneck is not
+the protein encoder.
+
+Diagnosis of the LSR/PASTE gap (evaluation-structure asymmetry: PASTE
+val positives were mostly val entries trained only as negatives) led to
+three fixes, validated on Kaggle 2026-12-10 (val only, no test eval;
+full report in [docs/experiments_20261210.md](docs/experiments_20261210.md)):
+
+| run | hit@10 | hit@100 | PASTE hit@100 | unseen-enzyme hit@100 | role acc |
+|---|---|---|---|---|---|
+| baseline (train+val library) | 7.31% | 29.41% | 4.75% | n/a | 67.8% |
+| A: `train_library=train_only` | 9.12% | 41.12% | 11.94% | 26.74% | 65.6% |
+| B phase1: A + curriculum + same-cluster hard negatives (w=2) | 10.08% | 45.83% | 18.53% | 32.28% | 72.0% |
+| B cont: +20 epochs continue-training (lr peak 4e-4) | 14.43% | 52.36% | 29.40% | 40.65% | 74.5% |
 
 Supporting Kaggle-validated scripts: `scripts/prostt5_3di.py` (ProstT5 3Di
 prediction), `scripts/pfam_domains.py` (Pfam domain segmentation),

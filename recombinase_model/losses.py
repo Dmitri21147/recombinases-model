@@ -13,7 +13,9 @@ from .data import ROLE_P
 
 
 def main_ranking_loss(scores: torch.Tensor, pos_mask: torch.Tensor,
-                      masked: torch.Tensor, cfg: TrainConfig) -> torch.Tensor:
+                      masked: torch.Tensor, cfg: TrainConfig,
+                      hard_neg_mask: torch.Tensor | None = None
+                      ) -> torch.Tensor:
     """Full-library multi-positive ranking on correct-role scores.
 
     scores [B, n_entries] cosine; pos_mask marks positive entries; masked
@@ -35,6 +37,14 @@ def main_ranking_loss(scores: torch.Tensor, pos_mask: torch.Tensor,
     valid_pos = valid_pos[has_pos]
     neg = scores.masked_fill(valid_pos | masked[has_pos], float("-inf"))
     tau = cfg.tau
+    if hard_neg_mask is not None and cfg.hard_negative_weight > 1.0:
+        # Weighted negative LSE: same-cluster hard negatives count
+        # hard_negative_weight times (logit shift tau*log(w)). Applies to
+        # softplus and InfoNCE alike via shared lse_neg; hybrid inherits.
+        import math
+        shift = tau * math.log(cfg.hard_negative_weight)
+        neg = neg + hard_neg_mask[has_pos].float() * shift
+        neg = neg.masked_fill(valid_pos | masked[has_pos], float("-inf"))
     lse_neg = tau * torch.logsumexp(neg / tau, dim=1)          # [B]
     pos_scores = scores.masked_fill(~valid_pos, float("-inf"))
 

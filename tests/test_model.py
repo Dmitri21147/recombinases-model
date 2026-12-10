@@ -616,5 +616,80 @@ class TestFullStep(unittest.TestCase):
                             str(kw))
 
 
+class TestExperiments20261210(unittest.TestCase):
+    def _trainer(self, **kw):
+        rows, ids, emb, clusters = synthetic_rows()
+        cfg = tiny_cfg(**kw)
+        bundle = build_dataset(rows, ids, emb, clusters, cfg)
+        return Trainer(cfg, bundle), cfg, bundle
+
+    def test_train_only_library_excludes_val(self):
+        trainer, cfg, bundle = self._trainer(train_library="train_only")
+        self.assertEqual(len(trainer.train_entry_idx), 3)
+        qs = bundle.queries["train"]
+        pos, masked, hard, pq, pe, pr, cm = trainer._batch_tensors(
+            qs, list(range(len(qs))), entry_subset=trainer.train_entry_idx)
+        self.assertEqual(pos.shape[1], 3)
+        self.assertTrue(all(int(e) < 3 for e in pe))
+        log = trainer.train_step(qs, list(range(min(4, len(qs)))))
+        self.assertTrue(math.isfinite(log["loss_total"]))
+        # Evaluation still full library.
+        val = trainer.evaluate("val")
+        self.assertIn("hit@100_visible", val)
+        self.assertIn("cluster_hit@100", val)
+        self.assertIn("per_query", val)
+
+    def test_hard_negative_weight_increases_loss(self):
+        scores = torch.tensor([[0.5, 0.4, 0.0]])
+        pos = torch.tensor([[True, False, False]])
+        masked = torch.zeros_like(pos)
+        hard = torch.tensor([[False, True, False]])
+        base = main_ranking_loss(scores, pos, masked, tiny_cfg())
+        weighted = main_ranking_loss(
+            scores, pos, masked, tiny_cfg(hard_negative_weight=2.0),
+            hard_neg_mask=hard)
+        self.assertGreater(float(weighted), float(base))
+        # Mask construction: E1/E2 same cluster c1.
+        trainer, cfg, bundle = self._trainer(hard_negative_weight=2.0)
+        qs = bundle.queries["train"]
+        _, _, hard_mask, *_ = trainer._batch_tensors(
+            qs, list(range(len(qs))))
+        self.assertTrue(hard_mask.any())
+
+    def test_curriculum_easy_pool_and_relax(self):
+        trainer, cfg, bundle = self._trainer(
+            curriculum=True, curriculum_easy_epochs=2,
+            curriculum_relax_epochs=2, curriculum_easy_quantile=0.5)
+        qs = bundle.queries["train"]
+        order, stats = trainer.curriculum_order(qs, 1)
+        self.assertEqual(len(order), len(qs))
+        self.assertLessEqual(stats["eligible"], len(qs))
+        self.assertGreaterEqual(stats["mean_identity_sampled"],
+                                stats["mean_identity_all"] - 1e-6)
+        _, stats3 = trainer.curriculum_order(qs, 3)
+        self.assertGreater(stats3["quantile"], 0.5)
+        _, stats9 = trainer.curriculum_order(qs, 9)
+        self.assertEqual(stats9["eligible"], len(qs))
+
+    def test_init_from_weights_only(self):
+        trainer, cfg, bundle = self._trainer()
+        trainer.fit()
+        ckpt = os.path.join(cfg.output_dir, cfg.run_name, "last.pt")
+        cfg2 = tiny_cfg(init_from=ckpt, epochs=1, lr=4e-4)
+        trainer2 = Trainer(cfg2, bundle)
+        trainer2.fit()
+        self.assertEqual(trainer2.epoch, 1)
+        self.assertTrue(os.path.exists(os.path.join(
+            cfg2.output_dir, cfg2.run_name, "val_per_query_best.npz")))
+
+    def test_nearest_identity_excludes_self(self):
+        from recombinase_model.data import nearest_identity
+        seqs = [dna("A"), dna("AC"), dna("T")]
+        ident = nearest_identity(seqs, seqs, exclude_identical=True)
+        self.assertLess(float(ident[0]), 1.0)
+        ident2 = nearest_identity(seqs, seqs, exclude_identical=False)
+        self.assertAlmostEqual(float(ident2[0]), 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

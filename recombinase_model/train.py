@@ -52,6 +52,7 @@ class Trainer:
             device=self.device).manual_seed(cfg.seed + 303)
         self.uniformity_gen = torch.Generator(
             device=self.device).manual_seed(cfg.seed + 404)
+        self.curriculum_gen = torch.Generator().manual_seed(cfg.seed + 505)
         # Backwards-compatible aliases (shuffle / dropout streams).
         self.cpu_gen = self.shuffle_gen
         self.gen = self.dropout_gen
@@ -67,6 +68,25 @@ class Trainer:
         self.entry_attp_idx_dev = b.entry_attp_idx.to(self.device)
         self.entry_attb_idx_dev = b.entry_attb_idx.to(self.device)
         self._step_count = 0
+        # Training-library subset (train_only excludes val entries from
+        # training; evaluation always uses the full train+val library).
+        self.train_entry_idx = [i for i, s in enumerate(b.entry_split)
+                                if s == "train"]
+        self._train_entry_pos = {e: i for i, e in
+                                 enumerate(self.train_entry_idx)}
+        # Integer cluster id per enzyme / entry for hard-negative masking.
+        cluster_ids = {c: i for i, c in enumerate(sorted(
+            {c for c in b.cluster_of_enzyme if c}))}
+        self.enzyme_cluster = [cluster_ids.get(c, -1)
+                               for c in b.cluster_of_enzyme]
+        self.entry_cluster = torch.tensor(
+            [self.enzyme_cluster[int(e)] for e in b.entry_enzyme.tolist()],
+            dtype=torch.long, device=self.device)
+        self.n_clusters = len(cluster_ids)
+        _te = torch.tensor(self.train_entry_idx, dtype=torch.long)
+        self.entry_enzyme_train = b.entry_enzyme[_te].to(self.device)
+        self.entry_attp_pos_train = b.entry_attp_pos[_te].to(self.device)
+        self.entry_attb_pos_train = b.entry_attb_pos[_te].to(self.device)
 
         self.model = RetrievalModel(cfg).to(self.device)
         # Weight decay only on matrix weights (Conv/Linear weight, ndim>=2);
@@ -124,33 +144,71 @@ class Trainer:
         dtype = torch.float16 if self.cfg.amp == "fp16" else torch.bfloat16
         return torch.autocast("cuda", dtype=dtype)
 
-    def _batch_tensors(self, qs: QuerySet, idx: list[int]):
-        """Pos/masked masks and role pairs for a query batch (on device)."""
+    def _batch_tensors(self, qs: QuerySet, idx: list[int],
+                       entry_subset: list[int] | None = None):
+        """Pos/masked/hard-neg masks and role pairs for a query batch.
+
+        entry_subset=None uses the full train+val library (evaluation);
+        a list restricts to those entry indices with remapping (training
+        with train_library=train_only). Returns pos, masked, hard_neg,
+        pair_q, pair_e, pair_role, cell_mask.
+        """
         cfg, b = self.cfg, self.bundle
-        n_entries = b.n_entries
+        if entry_subset is None:
+            remap = None
+            n_entries = b.n_entries
+        else:
+            remap = {e: i for i, e in enumerate(entry_subset)}
+            n_entries = len(entry_subset)
         pos_mask = torch.zeros(len(idx), n_entries, dtype=torch.bool)
         masked = torch.zeros(len(idx), n_entries, dtype=torch.bool)
         pair_q, pair_e, pair_role, cell_mask = [], [], [], []
         for row, qi in enumerate(idx):
-            pos = qs.pos_entries[qi]
+            pos_all = qs.pos_entries[qi]
+            pos = pos_all if remap is None else \
+                [remap[e] for e in pos_all if e in remap]
             if pos:
                 pos_mask[row, pos] = True
-            if cfg.shortcut_masking and qs.masked_entries[qi]:
-                masked[row, qs.masked_entries[qi]] = True
+            masked_all = qs.masked_entries[qi] if cfg.shortcut_masking else []
+            masked_sub = masked_all if remap is None else \
+                [remap[e] for e in masked_all if e in remap]
+            if masked_sub:
+                masked[row, masked_sub] = True
+            # Role pairs iterate original entries; pair_e is remapped.
+            pos_pairs = [(remap[e] if remap is not None else e, e)
+                         for e in pos_all
+                         if remap is None or e in remap]
             role = int(qs.role[qi])
             query_seq_idx = int(qs.seq_idx[qi])
-            for entry in pos:
+            for entry_sub, entry in pos_pairs:
                 pair_q.append(row)
-                pair_e.append(entry)
+                pair_e.append(entry_sub)
                 pair_role.append(role)
-                # Cell partner sequences: cells 0,2 use attB partner;
-                # cells 1,3 use attP partner. Mask if partner == query.
                 attb_eq = int(b.entry_attb_idx[entry]) == query_seq_idx
                 attp_eq = int(b.entry_attp_idx[entry]) == query_seq_idx
                 cell_mask.append([attb_eq, attp_eq, attb_eq, attp_eq]
                                  if cfg.shortcut_masking
                                  else [False] * 4)
+        # Hard negatives: entry enzyme shares a cluster with any positive
+        # enzyme of the query, and entry is not itself positive.
+        hard_neg = torch.zeros(len(idx), n_entries, dtype=torch.bool)
+        if cfg.hard_negative_weight > 1.0 and self.n_clusters:
+            entry_cluster = self.entry_cluster.cpu()
+            if entry_subset is not None:
+                entry_cluster = entry_cluster[entry_subset]
+            pos_cluster = torch.zeros(len(idx), self.n_clusters,
+                                      dtype=torch.bool)
+            for row, qi in enumerate(idx):
+                for enz in qs.pos_enzymes[qi]:
+                    c = self.enzyme_cluster[enz]
+                    if c >= 0:
+                        pos_cluster[row, c] = True
+            valid_cluster = entry_cluster >= 0
+            hard_neg[:, valid_cluster] = pos_cluster[
+                :, entry_cluster[valid_cluster]]
+            hard_neg &= ~pos_mask
         return (pos_mask.to(self.device), masked.to(self.device),
+                hard_neg.to(self.device),
                 torch.tensor(pair_q, dtype=torch.long, device=self.device),
                 torch.tensor(pair_e, dtype=torch.long, device=self.device),
                 torch.tensor(pair_role, dtype=torch.long, device=self.device),
@@ -216,22 +274,32 @@ class Trainer:
     def train_step(self, qs: QuerySet, idx: list[int]) -> dict:
         cfg = self.cfg
         self.model.train()
-        pos_mask, masked, pair_q, pair_e, pair_role, cell_mask = \
-            self._batch_tensors(qs, idx)
+        subset = self.train_entry_idx if cfg.train_library == "train_only" \
+            else None
+        pos_mask, masked, hard_neg, pair_q, pair_e, pair_role, cell_mask = \
+            self._batch_tensors(qs, idx, entry_subset=subset)
         query_enc = self.encoded_dna[qs.seq_idx[idx].to(self.device)]
         roles = qs.role[idx].to(self.device)
+        if subset is None:
+            entry_enzyme, attp_pos, attb_pos = (
+                self.entry_enzyme, self.entry_attp_pos, self.entry_attb_pos)
+        else:
+            entry_enzyme, attp_pos, attb_pos = (
+                self.entry_enzyme_train, self.entry_attp_pos_train,
+                self.entry_attb_pos_train)
         with self._autocast():
             u_enz, e_p, e_b = self.model.encode_library(
-                self.protein_emb, self.entry_enzyme,
+                self.protein_emb, entry_enzyme,
                 self.partner_attp_enc, self.partner_attb_enc,
-                self.entry_attp_pos, self.entry_attb_pos,
+                attp_pos, attb_pos,
                 partner_dropout=cfg.partner_dropout, generator=self.dropout_gen)
             q_p, q_b = self.model.encode_queries(query_enc)
             s_p = (q_p @ e_p.T).float()
             s_b = (q_b @ e_b.T).float()
             s_correct = torch.where((roles == ROLE_P)[:, None], s_p, s_b)
             losses = {}
-            losses["main"] = main_ranking_loss(s_correct, pos_mask, masked, cfg)
+            losses["main"] = main_ranking_loss(
+                s_correct, pos_mask, masked, cfg, hard_neg_mask=hard_neg)
             losses["role"] = role_loss(q_p, q_b, e_p, e_b, pair_q, pair_e,
                                        pair_role, cell_mask, cfg)
             losses["uni"] = uniformity_loss(self._sample_uniformity(u_enz)) \
@@ -244,14 +312,31 @@ class Trainer:
                 losses["clu"] = u_enz.sum() * 0.0
             total = (cfg.w_main * losses["main"] + cfg.w_role * losses["role"]
                      + cfg.w_uni * losses["uni"] + cfg.w_clu * losses["clu"])
+        # Per-loss gradient share on logging steps (hard-negative weighting
+        # has no normalization, so monitor main-loss gradient share).
+        next_step = self._step_count + 1
+        grad_shares = {}
+        if next_step % cfg.log_every_steps == 0:
+            weights = {"main": cfg.w_main, "role": cfg.w_role,
+                       "uni": cfg.w_uni, "clu": cfg.w_clu}
+            params = [p for p in self.model.parameters() if p.requires_grad]
+            norms = {}
+            for name, loss in losses.items():
+                if weights[name] == 0:
+                    norms[name] = 0.0
+                    continue
+                grads = torch.autograd.grad(
+                    weights[name] * loss, params, retain_graph=True,
+                    allow_unused=True)
+                norms[name] = math.sqrt(sum(
+                    float(g.float().pow(2).sum())
+                    for g in grads if g is not None))
+            denom = sum(norms.values()) or 1.0
+            grad_shares = {k: v / denom for k, v in norms.items()}
+            grad_shares.update({f"norm_{k}": v for k, v in norms.items()})
         self.optimizer.zero_grad(set_to_none=True)
         self.scaler.scale(total).backward()
         grad_norms = {}
-        # _step_count is incremented at the end of train_step and fit()
-        # logs when the incremented count is a multiple of log_every_steps,
-        # so due-ness must be judged on _step_count + 1 here; checking
-        # _step_count directly was off by one and logged grad={} always.
-        next_step = self._step_count + 1
         if (next_step % cfg.grad_norm_every_steps == 0
                 or next_step % cfg.log_every_steps == 0):
             for name, params in self.model.module_groups().items():
@@ -269,7 +354,7 @@ class Trainer:
         self._step_count += 1
         return {"loss_total": float(total.detach()),
                 **{f"loss_{k}": float(v.detach()) for k, v in losses.items()},
-                "grad_norms": grad_norms,
+                "grad_norms": grad_norms, "grad_shares": grad_shares,
                 "lr": self.scheduler.get_last_lr()[0]}
 
     # ------------------------------------------------------------------ eval
@@ -289,6 +374,7 @@ class Trainer:
                 partner_dropout=0.0)
         acc = RankingAccumulator(cfg.ks)
         max_p_all, max_b_all, hit100, topk_enz, has_pos_all = [], [], [], [], []
+        best_rank_all, cluster_hit100, top1_score = [], [], []
         entry_enzyme_np = b.entry_enzyme.numpy()
         for start in range(0, len(qs), cfg.batch_size):
             idx = list(range(start, min(start + cfg.batch_size, len(qs))))
@@ -326,6 +412,28 @@ class Trainer:
             hit100.append(torch.gather(valid_pos, 1, ranked[:, :100])
                           .any(dim=1).cpu().numpy())
             topk_enz.append(entry_enzyme_np[ranked[:, :100].cpu().numpy()])
+            # Per-query best positive rank (0 = no unmasked positive).
+            ranked_pos = torch.gather(valid_pos, 1, ranked)
+            positions = torch.arange(1, ranked.shape[1] + 1,
+                                     device=ranked.device)
+            ranks = torch.where(ranked_pos, positions[None, :],
+                                torch.full_like(positions[None, :], 10 ** 9))
+            br = ranks.min(dim=1).values.cpu().numpy()
+            best_rank_all.append(np.where(br >= 10 ** 9, 0, br))
+            top1_score.append(torch.gather(
+                s_correct.masked_fill(masked, float("-inf")), 1,
+                ranked[:, :1]).squeeze(1).cpu().numpy())
+            # Cluster-level hit@100: any Top100 entry enzyme shares a
+            # cluster with a positive enzyme.
+            entry_cluster_np = self.entry_cluster.cpu().numpy()
+            top100_cluster = entry_cluster_np[ranked[:, :100].cpu().numpy()]
+            ch = np.zeros(len(idx), dtype=bool)
+            for row, qi in enumerate(idx):
+                pos_clusters = {self.enzyme_cluster[e]
+                                for e in qs.pos_enzymes[qi]} - {-1}
+                ch[row] = bool(pos_clusters & set(
+                    top100_cluster[row].tolist()))
+            cluster_hit100.append(ch)
         result = acc.summary()
         max_p = np.concatenate(max_p_all) if max_p_all else np.zeros(0)
         max_b = np.concatenate(max_b_all) if max_b_all else np.zeros(0)
@@ -353,6 +461,30 @@ class Trainer:
             result.update(topk_enzyme_occupancy(np.concatenate(topk_enz)))
         result["nomatch"] = nomatch_scores(max_p, max_b)
         result["true_role"] = true_role
+        # Subset / cluster metrics + per-query export arrays (2026-12-10).
+        if hit100:
+            hit = np.concatenate(hit100)
+            visible = qs.enzyme_visible if qs.enzyme_visible is not None \
+                else np.zeros(len(qs), dtype=bool)
+            for name, sel in (("visible", visible & has_pos),
+                              ("unseen", ~visible & has_pos)):
+                result[f"hit@100_{name}"] = float(hit[sel].mean()) \
+                    if sel.any() else None
+                result[f"n_{name}"] = int(sel.sum())
+            chit = np.concatenate(cluster_hit100)
+            result["cluster_hit@100"] = float(chit[has_pos].mean()) \
+                if has_pos.any() else None
+            result["per_query"] = {
+                "best_rank": np.concatenate(best_rank_all),
+                "hit100": hit, "cluster_hit100": chit,
+                "has_positive": has_pos, "enzyme_visible": visible,
+                "nearest_identity": qs.nearest_identity,
+                "cluster_size": qs.cluster_size,
+                "role": true_role,
+                "source": np.array(qs.sources),
+                "max_score_p": max_p, "max_score_b": max_b,
+                "top1_score": np.concatenate(top1_score),
+            }
         if stratify_on and hit100:
             result["stratified_hit@100"] = self._stratify(
                 qs, np.concatenate(hit100).astype(float))
@@ -410,6 +542,7 @@ class Trainer:
             "cluster_gen": self.cluster_gen.get_state(),
             "dropout_gen": self.dropout_gen.get_state(),
             "uniformity_gen": self.uniformity_gen.get_state(),
+            "curriculum_gen": self.curriculum_gen.get_state(),
         }
 
     def _restore_rng_state(self, state: dict | None) -> None:
@@ -430,6 +563,8 @@ class Trainer:
             self.cluster_gen.set_state(state["cluster_gen"].cpu())
         if "uniformity_gen" in state:
             self.uniformity_gen.set_state(state["uniformity_gen"].cpu())
+        if "curriculum_gen" in state:
+            self.curriculum_gen.set_state(state["curriculum_gen"].cpu())
 
     def save_checkpoint(self, name: str, metrics: dict | None = None) -> str:
         path = os.path.join(self.run_dir, name)
@@ -492,7 +627,7 @@ class Trainer:
         self.load_model_weights(path)
         test = self.evaluate("test", stratify_on=False)
         result = {k: v for k, v in test.items()
-                  if k not in ("nomatch", "true_role")}
+                  if k not in ("nomatch", "true_role", "per_query")}
         result["checkpoint"] = path
         np.savez(os.path.join(self.run_dir, "test_nomatch_scores.npz"),
                  **test["nomatch"], true_role=test["true_role"])
@@ -509,6 +644,53 @@ class Trainer:
               flush=True)
         return result
 
+    def curriculum_order(self, qs: QuerySet, epoch: int):
+        """Query order for an epoch, with curriculum difficulty gating.
+
+        Difficulty = 1 - nearest other-train DNA identity (same role).
+        Epochs 1..easy_epochs: sample with replacement (same count/steps
+        as a full epoch) from the easiest easy_quantile fraction.
+        Next relax_epochs: quantile linearly relaxes to 1.0. After that,
+        plain shuffle. Independent curriculum RNG stream.
+        Returns (order, stats dict).
+        """
+        cfg = self.cfg
+        n = len(qs)
+        if not cfg.curriculum or qs.nearest_identity is None:
+            return (torch.randperm(n, generator=self.shuffle_gen).tolist(),
+                    {"curriculum": False, "eligible": n})
+        easy, relax = cfg.curriculum_easy_epochs, cfg.curriculum_relax_epochs
+        if epoch <= easy:
+            quantile = cfg.curriculum_easy_quantile
+        elif epoch <= easy + relax:
+            frac = (epoch - easy) / max(relax, 1)
+            quantile = cfg.curriculum_easy_quantile + \
+                (1.0 - cfg.curriculum_easy_quantile) * frac
+        else:
+            return (torch.randperm(n, generator=self.shuffle_gen).tolist(),
+                    {"curriculum": True, "eligible": n, "quantile": 1.0})
+        difficulty = 1.0 - qs.nearest_identity
+        threshold = float(np.quantile(difficulty, quantile))
+        eligible = np.nonzero(difficulty <= threshold)[0]
+        # Mixed sampling: easy_mix fraction from easy pool, rest from all
+        # queries (user-confirmed B1: easy_mix=0.5, quantile=0.5).
+        n_easy = int(round(n * cfg.curriculum_easy_mix))
+        pick_easy = torch.randint(len(eligible), (n_easy,),
+                                  generator=self.curriculum_gen).numpy()
+        pick_all = torch.randint(n, (n - n_easy,),
+                                 generator=self.curriculum_gen).numpy()
+        order = np.concatenate([eligible[pick_easy], pick_all])
+        perm = torch.randperm(n, generator=self.curriculum_gen).numpy()
+        order = order[perm].tolist()
+        stats = {"curriculum": True, "eligible": int(len(eligible)),
+                 "quantile": float(quantile),
+                 "easy_mix": float(cfg.curriculum_easy_mix),
+                 "difficulty_threshold": threshold,
+                 "mean_identity_sampled": float(
+                     qs.nearest_identity[order].mean()),
+                 "mean_identity_all": float(qs.nearest_identity.mean())}
+        return order, stats
+
     # ------------------------------------------------------------------ loop
     def fit(self) -> dict:
         cfg = self.cfg
@@ -516,10 +698,35 @@ class Trainer:
             json.dump(cfg.to_dict(), fh, indent=2)
         if cfg.resume:
             self.load_checkpoint(cfg.resume)
+        elif cfg.init_from:
+            # Weights-only init for continue-training: fresh optimizer,
+            # fresh LR schedule (peak = cfg.lr), epoch resets to 0.
+            self.load_model_weights(cfg.init_from)
+            print(f"[init-from] {cfg.init_from} fresh optimizer/schedule "
+                  f"lr_peak={cfg.lr} epochs={cfg.epochs}", flush=True)
         qs = self.bundle.queries["train"]
+        print(f"[library] train_library={cfg.train_library} "
+              f"train_entries={len(self.train_entry_idx)} "
+              f"full_entries={self.bundle.n_entries} "
+              f"hard_negative_weight={cfg.hard_negative_weight} "
+              f"curriculum={cfg.curriculum}", flush=True)
+        exposure = np.zeros(len(qs), dtype=np.int64)
         while self.epoch < cfg.epochs:
             self.epoch += 1
-            order = torch.randperm(len(qs), generator=self.shuffle_gen).tolist()
+            order, curr_stats = self.curriculum_order(qs, self.epoch)
+            epoch_counts = np.bincount(order, minlength=len(qs))
+            exposure += epoch_counts
+            curr_stats = {**curr_stats,
+                          "epoch_unique_queries": int((epoch_counts > 0).sum()),
+                          "epoch_max_exposure": int(epoch_counts.max()),
+                          "cum_unique_queries": int((exposure > 0).sum()),
+                          "cum_max_exposure": int(exposure.max()),
+                          "cum_mean_exposure": float(exposure.mean())}
+            np.savez(os.path.join(self.run_dir, "exposure_counts.npz"),
+                     exposure=exposure, epoch=self.epoch)
+            if curr_stats.get("curriculum"):
+                print(f"[curriculum epoch {self.epoch}] {curr_stats}",
+                      flush=True)
             epoch_logs, t0 = [], time.time()
             for start in range(0, len(order), cfg.batch_size):
                 idx = order[start:start + cfg.batch_size]
@@ -537,7 +744,14 @@ class Trainer:
             record = {"epoch": self.epoch,
                       "train_loss": float(np.mean(
                           [l["loss_total"] for l in epoch_logs])),
-                      "epoch_seconds": time.time() - t0}
+                      "epoch_seconds": time.time() - t0,
+                      "curriculum": curr_stats,
+                      "grad_shares_mean": {
+                          k: float(np.mean([l["grad_shares"][k]
+                                            for l in epoch_logs
+                                            if l.get("grad_shares")]))
+                          for k in ("main", "role", "uni", "clu")
+                          if any(l.get("grad_shares") for l in epoch_logs)}}
             if self.epoch % cfg.eval_every_epochs == 0 or \
                     self.epoch == cfg.epochs:
                 # Val ranking every eval; stratification / space metrics
@@ -549,7 +763,12 @@ class Trainer:
                     space_on=(cfg.space_metrics and self.epoch
                               % cfg.space_every_epochs == 0))
                 record["val"] = {k: v for k, v in val.items()
-                                 if k not in ("nomatch", "true_role")}
+                                 if k not in ("nomatch", "true_role", "per_query")}
+                if cfg.export_per_query and "per_query" in val:
+                    np.savez(os.path.join(
+                        self.run_dir,
+                        f"val_per_query_epoch{self.epoch}.npz"),
+                        **val["per_query"])
                 primary = val.get(cfg.primary_metric)
                 print(f"[epoch {self.epoch}] val {cfg.primary_metric}="
                       f"{primary} hit@10={val.get('hit@10')} "
@@ -561,9 +780,24 @@ class Trainer:
                     self.best_epoch = self.epoch
                     self.epochs_since_improvement = 0
                     self.save_checkpoint("best_primary.pt", record["val"])
+                    if cfg.export_per_query and "per_query" in val:
+                        np.savez(os.path.join(
+                            self.run_dir, "val_per_query_best.npz"),
+                            **val["per_query"])
                 elif primary is not None:
                     self.epochs_since_improvement = \
                         self.epoch - self.best_epoch
+                # Dual checkpoint: best by unseen-enzyme subset too
+                # (preregistered A/B success criterion 2026-12-10).
+                unseen = val.get("hit@100_unseen")
+                if unseen is not None and \
+                        unseen > self.best.get("hit@100_unseen", -1):
+                    self.best["hit@100_unseen"] = unseen
+                    self.save_checkpoint("best_unseen.pt", record["val"])
+                    if cfg.export_per_query and "per_query" in val:
+                        np.savez(os.path.join(
+                            self.run_dir, "val_per_query_best_unseen.npz"),
+                            **val["per_query"])
                 for k in cfg.ks:
                     key = f"hit@{k}"
                     if val.get(key) is not None and \
