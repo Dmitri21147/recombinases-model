@@ -38,3 +38,23 @@ Run on Kaggle GPU (no local GPU): `scripts/embedding_test.py` does extraction
 | cosine within / between cluster | 0.993 / 0.950 | 0.996 / 0.972 |
 | kNN-10 same-cluster fraction | 0.798 | 0.802 |
 | silhouette (sample) | 0.428 | 0.429 |
+
+## Retrieval model training
+
+Formal training code is in `recombinase_model/` (config / data / model /
+losses / metrics / train) with CLI entry `scripts/train.py`; see
+[TRAINING.md](TRAINING.md) for launch instructions and the ablation
+matrix mapped to config flags. CPU synthetic tests:
+`python -m unittest discover -s tests -v`.
+
+Baseline v1 (SaProt 1.3B+3Di full-mean, DNA CNN mean pooling, MLP partner
+fusion, softplus main loss + role/uniformity/cluster losses, batch 1024,
+fp16 on T4, 30 epochs) validated on Kaggle 2026-12-10
+(`zldeng275132/recombinase-train-baseline`): val hit@100 29.41%,
+hit@10 7.31%, MRR 0.051, role accuracy 67.8%. Stratified hit@100:
+LSR-predicted rows 45.5% vs PASTE-predicted rows 4.7%.
+
+Supporting Kaggle-validated scripts: `scripts/prostt5_3di.py` (ProstT5 3Di
+prediction), `scripts/pfam_domains.py` (Pfam domain segmentation),
+`scripts/extract_embeddings.py` (SaProt/ESM-2 pooled embeddings),
+`scripts/benchmark_step.py` (training-step benchmark).

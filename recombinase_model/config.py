@@ -1,0 +1,187 @@
+"""Configuration for the recombinase retrieval model.
+
+Every ablation switch from the design summary is a field here. Override from
+the CLI with ``--set key=value`` (repeatable) or a JSON file with ``--config``.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field, fields
+from typing import Any
+
+POOLING_PROTEIN = ("full_mean", "full_max", "seg_mean_concat", "seg_max_concat")
+POOLING_DNA = ("mean", "max", "attention")
+FUSIONS = ("mlp", "gated_attention", "none")
+MAIN_LOSSES = ("softplus", "infonce", "hybrid")
+LOSS_AVERAGING = ("per_entry", "per_query")
+PROTEIN_GROUPS = ("saprot", "esm2")
+AMP_MODES = ("fp16", "bf16", "none")
+
+
+@dataclass
+class TrainConfig:
+    """All training / model / ablation settings. Defaults = baseline v1."""
+
+    # --- data paths (empty = auto-discover under /kaggle/input, then local) ---
+    final_table_path: str = ""
+    embeddings_path: str = ""          # explicit npz; else by protein_group
+    clusters_path: str = ""
+    output_dir: str = "runs"
+    run_name: str = "baseline"
+
+    # --- protein side ---
+    protein_group: str = "saprot"      # saprot | esm2
+    protein_pooling: str = "full_mean"  # see POOLING_PROTEIN
+
+    # --- DNA CNN ---
+    dna_pooling: str = "mean"          # mean | max | attention
+    distance_channels: bool = True     # signed distance + Gaussian centre weight
+    distance_sigma: float = 10.0       # Gaussian sigma in bp
+    cnn_channels: int = 128
+    cnn_blocks: int = 4                # dilations 1,2,4,8,...
+    cnn_dropout: float = 0.1
+
+    # --- shared space / fusion ---
+    shared_dim: int = 256              # 256 | 512
+    proj_hidden: int = 512
+    proj_dropout: float = 0.1
+    fusion: str = "mlp"                # mlp | gated_attention | none
+    fusion_heads: int = 4              # gated_attention only
+    fusion_dropout: float = 0.1        # independent of proj_dropout
+    partner_dropout: float = 0.2       # per-step resampled, whole-row mask (both roles)
+    shortcut_masking: bool = True      # mask entries whose partner == query
+
+    # --- losses ---
+    main_loss: str = "softplus"        # softplus | infonce | hybrid
+    hybrid_alpha: float = 0.5          # hybrid: alpha*softplus+(1-alpha)*infonce
+    # Averaging scheme for BOTH main and role losses (user wants both
+    # schemes tested, 2026-12-09): per_entry = every positive relation
+    # equal weight; per_query = every query equal weight.
+    loss_averaging: str = "per_entry"  # per_entry | per_query
+    tau: float = 0.07                  # main-loss temperature (fixed)
+    role_tau: float = 0.07             # role 2x2 softmax temperature
+    cluster_tau: float = 0.1           # SupCon temperature
+    w_main: float = 1.0
+    w_role: float = 1.0
+    w_uni: float = 1.0
+    w_clu: float = 1.0
+    uniformity_sample: int = 1024      # enzymes sampled per step, no replacement
+    cluster_sample_clusters: int = 256  # non-singleton clusters per step
+    cluster_sample_per_cluster: int = 4  # cap; small clusters take all members
+    cluster_sample_singletons: int = 64  # singleton enzymes, negative-only
+
+    # --- optimisation ---
+    batch_size: int = 1024
+    # lr is the OneCycle PEAK learning rate (user decision 2026-12-09:
+    # warmup+cosine). Actual lr starts at lr/25, warms up linearly to lr
+    # over warmup_ratio of total steps, then cosine-anneals to ~0.
+    lr: float = 8e-4
+    # Weight decay applies ONLY to matrix weights (Conv/Linear weight);
+    # norm weights, biases and scalars (e.g. fusion alpha) are not decayed.
+    weight_decay: float = 0.01
+    warmup_ratio: float = 0.05         # fraction of total steps warming up
+    epochs: int = 30                   # max epochs (early stopping may cut)
+    early_stop_patience: int = 5       # epochs w/o primary improvement; 0=off
+    seed: int = 42
+    grad_clip: float = 1.0
+    amp: str = "fp16"                  # fp16 (T4) | bf16 (Ampere+) | none
+    chunk_size: int = 4096             # partner CNN chunk
+    grad_checkpointing: bool = True
+
+    # --- evaluation / checkpointing ---
+    eval_every_epochs: int = 1         # val ranking evaluation frequency
+    primary_metric: str = "hit@100"    # val metric for best checkpoint
+    ks: tuple = (1, 5, 10, 20, 50, 100, 200, 500, 1000)
+    stratify: bool = True              # val stratification breakdowns
+    stratify_every_epochs: int = 1     # stratification frequency (epochs)
+    space_metrics: bool = True         # train/val vector-space metrics
+    space_every_epochs: int = 1        # space-metrics frequency (epochs)
+    # Test is never evaluated during fit(); use the explicit --eval-test
+    # CLI path, which loads the best_primary checkpoint.
+    log_every_steps: int = 10
+    grad_norm_every_steps: int = 10
+    resume: str = ""                   # path to last.pt to resume from
+    device: str = ""                   # empty = cuda if available else cpu
+
+    def validate(self) -> "TrainConfig":
+        checks = [
+            ("protein_group", PROTEIN_GROUPS), ("protein_pooling", POOLING_PROTEIN),
+            ("dna_pooling", POOLING_DNA), ("fusion", FUSIONS),
+            ("main_loss", MAIN_LOSSES), ("amp", AMP_MODES),
+            ("loss_averaging", LOSS_AVERAGING),
+        ]
+        for name, allowed in checks:
+            if getattr(self, name) not in allowed:
+                raise ValueError(f"{name}={getattr(self, name)!r} not in {allowed}")
+        if not 0.0 <= self.partner_dropout < 1.0:
+            raise ValueError("partner_dropout must be in [0,1)")
+        if self.shared_dim not in (256, 512):
+            raise ValueError("shared_dim must be 256 or 512")
+        for name in ("uniformity_sample", "cluster_sample_clusters",
+                     "cluster_sample_per_cluster",
+                     "cluster_sample_singletons",
+                     "early_stop_patience"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be >= 0")
+        for name in ("eval_every_epochs", "stratify_every_epochs",
+                     "space_every_epochs", "epochs", "batch_size"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be >= 1")
+        return self
+
+    @property
+    def protein_input_dim(self) -> int:
+        return 3840 if self.protein_pooling.startswith("seg_") else 1280
+
+    def to_dict(self) -> dict:
+        d = {f.name: getattr(self, f.name) for f in fields(self)}
+        d["ks"] = list(self.ks)
+        return d
+
+
+def _coerce(raw: str, current: Any) -> Any:
+    """Coerce a CLI string to the type of the existing field value."""
+    if isinstance(current, bool):
+        if raw.lower() in ("1", "true", "yes", "on"):
+            return True
+        if raw.lower() in ("0", "false", "no", "off"):
+            return False
+        raise ValueError(f"cannot parse bool from {raw!r}")
+    if isinstance(current, int):
+        return int(raw)
+    if isinstance(current, float):
+        return float(raw)
+    if isinstance(current, tuple):
+        return tuple(int(x) for x in raw.split(",") if x.strip())
+    return raw
+
+
+def apply_overrides(cfg: TrainConfig, overrides: list[str]) -> TrainConfig:
+    """Apply ``key=value`` strings onto a config, with type coercion."""
+    names = {f.name for f in fields(cfg)}
+    for item in overrides:
+        if "=" not in item:
+            raise ValueError(f"override {item!r} is not key=value")
+        key, raw = item.split("=", 1)
+        key = key.strip()
+        if key not in names:
+            raise ValueError(f"unknown config key {key!r}; valid: {sorted(names)}")
+        setattr(cfg, key, _coerce(raw.strip(), getattr(cfg, key)))
+    return cfg.validate()
+
+
+def load_config(config_path: str = "", overrides: list[str] | None = None) -> TrainConfig:
+    cfg = TrainConfig()
+    if config_path:
+        with open(config_path) as fh:
+            data = json.load(fh)
+        names = {f.name for f in fields(cfg)}
+        for key, value in data.items():
+            if key not in names:
+                raise ValueError(f"unknown config key {key!r} in {config_path}")
+            if key == "ks":
+                value = tuple(value)
+            setattr(cfg, key, value)
+    if overrides:
+        apply_overrides(cfg, overrides)
+    return cfg.validate()
