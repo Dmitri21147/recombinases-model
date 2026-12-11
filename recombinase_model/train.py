@@ -22,7 +22,8 @@ from .config import TrainConfig
 from .data import ROLE_P, DataBundle, QuerySet, load_dataset
 from .losses import (cluster_supcon_loss, main_ranking_loss, role_loss,
                      uniformity_loss)
-from .metrics import (RankingAccumulator, identity_bin, nearest_train_identity,
+from .metrics import (RankingAccumulator, enzyme_ranking_metrics,
+                      identity_bin, nearest_train_identity,
                       nomatch_scores, ranking_metrics, role_metrics,
                       space_metrics, stratify, topk_enzyme_occupancy)
 from .model import RetrievalModel
@@ -189,10 +190,13 @@ class Trainer:
                 cell_mask.append([attb_eq, attp_eq, attb_eq, attp_eq]
                                  if cfg.shortcut_masking
                                  else [False] * 4)
-        # Hard negatives: entry enzyme shares a cluster with any positive
-        # enzyme of the query, and entry is not itself positive.
+        # Same-cluster negatives: entry enzyme shares a cluster with any
+        # positive enzyme of the query, and entry is not itself positive.
+        # Used for hard-negative upweighting (weight>1) and open-set
+        # downweighting (same_cluster_neg_weight<1) alike.
         hard_neg = torch.zeros(len(idx), n_entries, dtype=torch.bool)
-        if cfg.hard_negative_weight > 1.0 and self.n_clusters:
+        if (cfg.hard_negative_weight * cfg.same_cluster_neg_weight != 1.0
+                and self.n_clusters):
             entry_cluster = self.entry_cluster.cpu()
             if entry_subset is not None:
                 entry_cluster = entry_cluster[entry_subset]
@@ -297,6 +301,18 @@ class Trainer:
             s_p = (q_p @ e_p.T).float()
             s_b = (q_b @ e_b.T).float()
             s_correct = torch.where((roles == ROLE_P)[:, None], s_p, s_b)
+            if cfg.pseudo_unseen_rate > 0:
+                # Pseudo-unseen masking: selected queries score their
+                # positive entries with the pure protein vector (partner
+                # removed), simulating an unseen enzyme. Main loss only.
+                q_correct = torch.where((roles == ROLE_P)[:, None],
+                                        q_p, q_b)
+                s_pure = (q_correct @ u_enz[entry_enzyme].T).float()
+                pseudo = torch.rand(len(idx), device=self.device,
+                                    generator=self.dropout_gen) \
+                    < cfg.pseudo_unseen_rate
+                s_correct = torch.where(
+                    pos_mask & pseudo[:, None], s_pure, s_correct)
             losses = {}
             losses["main"] = main_ranking_loss(
                 s_correct, pos_mask, masked, cfg, hard_neg_mask=hard_neg)
@@ -373,6 +389,7 @@ class Trainer:
                 self.entry_attp_pos, self.entry_attb_pos,
                 partner_dropout=0.0)
         acc = RankingAccumulator(cfg.ks)
+        enz_acc = RankingAccumulator(cfg.ks, prefix="enz_")
         max_p_all, max_b_all, hit100, topk_enz, has_pos_all = [], [], [], [], []
         best_rank_all, cluster_hit100, top1_score = [], [], []
         entry_enzyme_np = b.entry_enzyme.numpy()
@@ -387,6 +404,10 @@ class Trainer:
             roles = qs.role[idx].to(self.device)
             s_correct = torch.where((roles == ROLE_P)[:, None], s_p, s_b)
             acc.add(ranking_metrics(s_correct, pos_mask, masked, cfg.ks))
+            enz_acc.add(enzyme_ranking_metrics(
+                s_correct, pos_mask, masked, self.entry_enzyme,
+                b.n_enzymes, cfg.ks, tau=cfg.enzyme_agg_tau,
+                method=cfg.enzyme_aggregation))
             # Per-hypothesis max with shortcut masking for role / no-match.
             # Mask for hypothesis P: attB partner == query; hypothesis B:
             # attP partner == query. masked[] already holds correct-role
@@ -435,6 +456,7 @@ class Trainer:
                     top100_cluster[row].tolist()))
             cluster_hit100.append(ch)
         result = acc.summary()
+        result.update(enz_acc.summary())
         max_p = np.concatenate(max_p_all) if max_p_all else np.zeros(0)
         max_b = np.concatenate(max_b_all) if max_b_all else np.zeros(0)
         true_role = qs.role.numpy()
@@ -772,6 +794,8 @@ class Trainer:
                 primary = val.get(cfg.primary_metric)
                 print(f"[epoch {self.epoch}] val {cfg.primary_metric}="
                       f"{primary} hit@10={val.get('hit@10')} "
+                      f"enz_hit@10={val.get('enz_hit@10')} "
+                      f"enz_hit@100={val.get('enz_hit@100')} "
                       f"mrr={val.get('mrr')} role_acc="
                       f"{val.get('role_accuracy')}", flush=True)
                 if primary is not None and \

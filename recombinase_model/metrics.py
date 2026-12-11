@@ -1,9 +1,14 @@
 """Evaluation metrics: ranking, role, stratification, vector space, no-match.
 
-Ranking convention: entry-level, scores not merged by enzyme. Masked
-(shortcut) entries are excluded from ranking; masked positives do not count.
-Queries with no unmasked positive in the library are excluded from ranking
-denominators and reported as coverage.
+Ranking convention: BOTH entry-level (scores not merged by enzyme) and
+enzyme-level (per-enzyme LogMeanExp over its entries, tau=0.07; user
+approved 2026-12-11 after val diagnostics showed same-enzyme entries
+diluting TopK: hit@100 52.94 -> 59.91%). Deployment delivers enzyme TopK,
+so enzyme-level is the deployment口径; entry-level is kept for continuity
+with past experiments. Masked (shortcut) entries are excluded from both;
+an enzyme is excluded only when ALL its entries are masked. Queries with
+no unmasked positive in the library are excluded from ranking denominators
+and reported as coverage.
 """
 from __future__ import annotations
 
@@ -60,10 +65,15 @@ def ranking_metrics(scores: torch.Tensor, pos_mask: torch.Tensor,
 
 
 class RankingAccumulator:
-    """Aggregate ranking_metrics partials across query batches."""
+    """Aggregate ranking_metrics partials across query batches.
 
-    def __init__(self, ks: tuple):
+    ``prefix`` namespaces summary keys ("" entry-level, "enz_" enzyme-level)
+    so both can live in one result dict.
+    """
+
+    def __init__(self, ks: tuple, prefix: str = ""):
         self.ks = ks
+        self.prefix = prefix
         self.sums: Counter = Counter()
         self.best_ranks: list[np.ndarray] = []
 
@@ -75,21 +85,81 @@ class RankingAccumulator:
                 self.sums[key] += value
 
     def summary(self) -> dict:
+        p = self.prefix
         n = self.sums["n_with_positive"]
-        out = {"n_queries": self.sums["n_queries"], "n_with_positive": n,
-               "positive_coverage": n / max(self.sums["n_queries"], 1)}
+        out = {f"{p}n_queries": self.sums["n_queries"],
+               f"{p}n_with_positive": n,
+               f"{p}positive_coverage": n / max(self.sums["n_queries"], 1)}
         if n == 0:
             return out
-        out["mrr"] = self.sums["rr_sum"] / n
-        out["map"] = self.sums["ap_sum"] / n
-        out["mean_rank"] = self.sums["rank_sum"] / n
+        out[f"{p}mrr"] = self.sums["rr_sum"] / n
+        out[f"{p}map"] = self.sums["ap_sum"] / n
+        out[f"{p}mean_rank"] = self.sums["rank_sum"] / n
         ranks = np.concatenate(self.best_ranks)
-        out["median_rank"] = float(np.median(ranks))
+        out[f"{p}median_rank"] = float(np.median(ranks))
         for k in self.ks:
-            out[f"hit@{k}"] = self.sums[f"hit@{k}_sum"] / n
-            out[f"recall@{k}"] = self.sums[f"recall@{k}_sum"] / n
-            out[f"ndcg@{k}"] = self.sums[f"ndcg@{k}_sum"] / n
+            out[f"{p}hit@{k}"] = self.sums[f"hit@{k}_sum"] / n
+            out[f"{p}recall@{k}"] = self.sums[f"recall@{k}_sum"] / n
+            out[f"{p}ndcg@{k}"] = self.sums[f"ndcg@{k}_sum"] / n
         return out
+
+
+def enzyme_aggregate_scores(scores: torch.Tensor, entry_enzyme: torch.Tensor,
+                            n_enzymes: int, masked: torch.Tensor,
+                            tau: float = 0.07, method: str = "lme"
+                            ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Aggregate entry scores [n, entries] to enzyme scores [n, n_enzymes].
+
+    method="lme": tau * log(mean(exp(s/tau))) over the enzyme's unmasked
+    entries (LogMeanExp, matches 2026-12-11 val diagnostics, tau=0.07 best).
+    method="max": max over unmasked entries.
+    Returns (enzyme_scores, enzyme_masked); enzymes with no unmasked entry
+    (or no entry at all) get score -inf and masked=True.
+    """
+    entry_enzyme = entry_enzyme.to(scores.device)
+    idx = entry_enzyme[None, :].expand_as(scores)
+    if method == "max":
+        agg = scores.new_full((len(scores), n_enzymes), float("-inf"))
+        agg.scatter_reduce_(
+            1, idx, scores.masked_fill(masked, float("-inf")),
+            reduce="amax", include_self=True)
+        return agg, ~torch.isfinite(agg)
+    if method != "lme":
+        raise ValueError(f"enzyme aggregation method {method!r} not lme/max")
+    # Shift by per-query max for numerical stability.
+    shift = scores.masked_fill(masked, float("-inf")).max(
+        dim=1, keepdim=True).values
+    shift = torch.where(torch.isfinite(shift), shift,
+                        torch.zeros_like(shift))
+    exp_s = torch.exp((scores - shift) / tau).masked_fill(masked, 0.0)
+    sum_exp = scores.new_zeros((len(scores), n_enzymes)).index_add(
+        1, entry_enzyme, exp_s)
+    count = scores.new_zeros((len(scores), n_enzymes)).index_add(
+        1, entry_enzyme, (~masked).float())
+    has = count > 0
+    agg = torch.full_like(sum_exp, float("-inf"))
+    agg[has] = shift.expand_as(agg)[has] + tau * (
+        torch.log(sum_exp[has]) - torch.log(count[has]))
+    return agg, ~has
+
+
+def enzyme_ranking_metrics(scores: torch.Tensor, pos_mask: torch.Tensor,
+                           masked: torch.Tensor,
+                           entry_enzyme: torch.Tensor, n_enzymes: int,
+                           ks: tuple, tau: float = 0.07,
+                           method: str = "lme") -> dict:
+    """ranking_metrics on enzyme-aggregated scores.
+
+    A positive enzyme is one owning >=1 positive entry (even if that entry
+    itself is shortcut-masked) with >=1 unmasked entry to score from.
+    """
+    agg, enz_masked = enzyme_aggregate_scores(
+        scores, entry_enzyme, n_enzymes, masked, tau=tau, method=method)
+    entry_enzyme = entry_enzyme.to(scores.device)
+    pos_enz = torch.zeros((len(scores), n_enzymes), dtype=torch.bool,
+                          device=scores.device)
+    pos_enz.scatter_(1, entry_enzyme[None, :].expand_as(scores), pos_mask)
+    return ranking_metrics(agg, pos_enz, enz_masked, ks)
 
 
 def role_metrics(true_role: np.ndarray, max_score_p: np.ndarray,

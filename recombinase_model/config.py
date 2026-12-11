@@ -78,6 +78,22 @@ class TrainConfig:
     # Same-cluster hard-negative multiplier in main loss negative LSE
     # (weighted logsumexp: hard negatives get +tau*log(weight) logit).
     hard_negative_weight: float = 1.0
+    # Open-set negative weighting (old V3 evidence 2026-12-11: same-cluster
+    # unlabeled entries contain false negatives, downweighting them to 0.25
+    # gave net gain; opposite direction to hard_negative_weight x2).
+    # Multiplier on same-cluster negative entries in main-loss LSE, applied
+    # IN ADDITION to hard_negative_weight (total shift tau*log(product)).
+    # 1.0 = off. Planned experiment: hard_negative_weight=1.0,
+    # same_cluster_neg_weight=0.25 (vs B1/C hard x2), single-factor.
+    same_cluster_neg_weight: float = 1.0
+    # Pseudo-unseen masking (old V2: 50% of queries had the candidate
+    # profile containing the query DNA masked, hit@100 +0.28pp, unseen
+    # +0.42pp; 75% destructive collapsed). Adaptation: per training step,
+    # each query with prob. pseudo_unseen_rate has its POSITIVE entries
+    # scored with the pure protein vector (partner fusion removed) in the
+    # main loss only, simulating an unseen enzyme with no known partner.
+    # Negatives stay fused; role loss unchanged. 0.0 = off; planned 0.5.
+    pseudo_unseen_rate: float = 0.0
     # Curriculum by query difficulty (1 - nearest other-train DNA identity,
     # same role): epochs 1..easy_epochs sample (with replacement, same
     # steps/epoch) from easiest easy_quantile fraction; next relax_epochs
@@ -108,6 +124,14 @@ class TrainConfig:
 
     # --- evaluation / checkpointing ---
     eval_every_epochs: int = 1         # val ranking evaluation frequency
+    # Enzyme-level aggregation reported alongside entry-level (user
+    # approved 2026-12-11): lme = LogMeanExp tau=0.07 over an enzyme's
+    # entries; max also available. primary_metric may be "enz_hit@100"
+    # etc., but default stays entry-level hit@100 so C2 (scheduled
+    # 2026-12-12) checkpoint selection stays comparable to C1; switch
+    # primary to enz_* after C2.
+    enzyme_aggregation: str = "lme"    # lme | max
+    enzyme_agg_tau: float = 0.07
     primary_metric: str = "hit@100"    # val metric for best checkpoint
     ks: tuple = (1, 5, 10, 20, 50, 100, 200, 500, 1000)
     stratify: bool = True              # val stratification breakdowns
@@ -150,6 +174,19 @@ class TrainConfig:
                 raise ValueError(f"{name} must be >= 1")
         if self.hard_negative_weight < 1.0:
             raise ValueError("hard_negative_weight must be >= 1.0")
+        if self.same_cluster_neg_weight <= 0:
+            raise ValueError("same_cluster_neg_weight must be > 0")
+        if not 0.0 <= self.pseudo_unseen_rate < 1.0:
+            raise ValueError("pseudo_unseen_rate must be in [0,1)")
+        if self.enzyme_aggregation not in ("lme", "max"):
+            raise ValueError("enzyme_aggregation must be lme or max")
+        if self.enzyme_agg_tau <= 0:
+            raise ValueError("enzyme_agg_tau must be > 0")
+        import re
+        if not re.fullmatch(r"(enz_)?hit@\d+", self.primary_metric):
+            raise ValueError(
+                f"primary_metric={self.primary_metric!r} must look like "
+                "hit@100 or enz_hit@100")
         if not 0.0 < self.curriculum_easy_quantile <= 1.0:
             raise ValueError("curriculum_easy_quantile must be in (0,1]")
         if not 0.0 <= self.curriculum_easy_mix <= 1.0:

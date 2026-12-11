@@ -72,3 +72,30 @@ Supporting Kaggle-validated scripts: `scripts/prostt5_3di.py` (ProstT5 3Di
 prediction), `scripts/pfam_domains.py` (Pfam domain segmentation),
 `scripts/extract_embeddings.py` (SaProt/ESM-2 pooled embeddings),
 `scripts/benchmark_step.py` (training-step benchmark).
+
+## C1, test evaluation, diagnostics (2026-12-11)
+
+127 enzymes with attP/attB roles swapped between LSR/PASTE were corrected
+(Kaggle dataset v20). C1 = B1 config on corrected data, single 50-epoch
+run: val hit@100 48.90%, PASTE 23.93%, unseen 36.03%, role 73.8%
+(best epoch 40) — below B1 two-stage 52.36%, confounded by data
+correction and schedule; see
+[docs/experiments_20261211_c1.md](docs/experiments_20261211_c1.md).
+C2 (C1 with w_uni=w_clu=0.1) pending Kaggle quota refresh 2026-12-12.
+
+One-time test evaluation (not for tuning): B1_cont hit@100 19.59%,
+C1 20.25%; experimental rows only 7.33%, attB queries 12.51% vs attP
+45.50%, cluster hit@100 51.5% — see
+[docs/test_eval_2026-12-11.md](docs/test_eval_2026-12-11.md).
+
+Val diagnostics: enzyme-level LogMeanExp aggregation raises B1_cont
+hit@100 52.94% -> 59.91% (adopted for evaluation/deployment, dual
+entry/enzyme reporting in code); partner fusion is real signal
+(shuffled partners 34.70%); same-role site branch no-go; RC queries
+collapse (12.36%), deferred. See
+[docs/val_diagnostics_2026-12-11.md](docs/val_diagnostics_2026-12-11.md)
+and [docs/old_repo_improvement_plan_2026-12-11.md](docs/old_repo_improvement_plan_2026-12-11.md).
+
+Prepared switches (default off): `same_cluster_neg_weight` (open-set
+negative downweighting), `pseudo_unseen_rate` (pseudo-unseen masking).
+39 CPU tests pass; Kaggle CPU smoke validated.

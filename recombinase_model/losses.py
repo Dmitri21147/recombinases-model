@@ -37,12 +37,16 @@ def main_ranking_loss(scores: torch.Tensor, pos_mask: torch.Tensor,
     valid_pos = valid_pos[has_pos]
     neg = scores.masked_fill(valid_pos | masked[has_pos], float("-inf"))
     tau = cfg.tau
-    if hard_neg_mask is not None and cfg.hard_negative_weight > 1.0:
-        # Weighted negative LSE: same-cluster hard negatives count
-        # hard_negative_weight times (logit shift tau*log(w)). Applies to
-        # softplus and InfoNCE alike via shared lse_neg; hybrid inherits.
+    # hard_neg_mask marks same-cluster negative entries. Their total LSE
+    # weight is hard_negative_weight * same_cluster_neg_weight: >1 upweights
+    # (hard-negative mining, B1/C), <1 downweights (open-set false-negative
+    # protection, planned experiment). Logit shift tau*log(product).
+    # Applies to softplus and InfoNCE alike via shared lse_neg.
+    same_cluster_weight = cfg.hard_negative_weight \
+        * cfg.same_cluster_neg_weight
+    if hard_neg_mask is not None and same_cluster_weight != 1.0:
         import math
-        shift = tau * math.log(cfg.hard_negative_weight)
+        shift = tau * math.log(same_cluster_weight)
         neg = neg + hard_neg_mask[has_pos].float() * shift
         neg = neg.masked_fill(valid_pos | masked[has_pos], float("-inf"))
     lse_neg = tau * torch.logsumexp(neg / tau, dim=1)          # [B]

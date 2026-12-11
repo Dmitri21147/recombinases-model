@@ -16,7 +16,10 @@ from recombinase_model.config import TrainConfig, apply_overrides
 from recombinase_model.data import ROLE_B, ROLE_P, build_dataset, encode_dna
 from recombinase_model.losses import (cluster_supcon_loss, main_ranking_loss,
                                       role_loss, uniformity_loss)
-from recombinase_model.metrics import ranking_metrics, space_metrics
+from recombinase_model.metrics import (RankingAccumulator,
+                                      enzyme_aggregate_scores,
+                                      enzyme_ranking_metrics,
+                                      ranking_metrics, space_metrics)
 from recombinase_model.train import Trainer
 
 torch.manual_seed(0)
@@ -689,6 +692,93 @@ class TestExperiments20261210(unittest.TestCase):
         self.assertLess(float(ident[0]), 1.0)
         ident2 = nearest_identity(seqs, seqs, exclude_identical=False)
         self.assertAlmostEqual(float(ident2[0]), 1.0)
+
+
+class TestEnzymeLevelAndNextExperiments20261211(unittest.TestCase):
+    """Enzyme-level LME metrics + open-set downweight + pseudo-unseen."""
+
+    def test_enzyme_lme_hand_computed_and_masking(self):
+        # Enzyme 0: entries 0,1 scores 0.7,0.0; enzyme 1: entry 2 score 0.5.
+        scores = torch.tensor([[0.7, 0.0, 0.5]])
+        entry_enzyme = torch.tensor([0, 0, 1])
+        masked = torch.zeros(1, 3, dtype=torch.bool)
+        agg, enz_masked = enzyme_aggregate_scores(
+            scores, entry_enzyme, 2, masked, tau=0.07, method="lme")
+        expected = 0.07 * math.log((math.exp(0.7 / 0.07) + 1.0) / 2)
+        self.assertAlmostEqual(float(agg[0, 0]), expected, places=5)
+        self.assertAlmostEqual(float(agg[0, 1]), 0.5, places=6)
+        self.assertFalse(bool(enz_masked.any()))
+        # Max method and all-masked enzyme.
+        agg_max, _ = enzyme_aggregate_scores(
+            scores, entry_enzyme, 2, masked, method="max")
+        self.assertAlmostEqual(float(agg_max[0, 0]), 0.7, places=6)
+        masked2 = torch.tensor([[True, True, False]])
+        agg2, enz_masked2 = enzyme_aggregate_scores(
+            scores, entry_enzyme, 2, masked2, method="lme")
+        self.assertTrue(bool(enz_masked2[0, 0]))
+        self.assertFalse(bool(enz_masked2[0, 1]))
+
+    def test_enzyme_ranking_beats_entry_when_same_enzyme_floods(self):
+        # Positive enzyme 1 has one entry ranked below 3 entries of enzyme 0:
+        # entry hit@1=0 but enzyme hit@1... enzyme0 LME > enzyme1, so use
+        # hit@2: entry-level top2 all enzyme0 (miss), enzyme top2 hits.
+        scores = torch.tensor([[0.9, 0.89, 0.88, 0.5]])
+        pos = torch.tensor([[False, False, False, True]])
+        masked = torch.zeros_like(pos)
+        entry_enzyme = torch.tensor([0, 0, 0, 1])
+        entry = ranking_metrics(scores, pos, masked, (2,))
+        enz = enzyme_ranking_metrics(scores, pos, masked, entry_enzyme, 2,
+                                     (2,))
+        self.assertEqual(entry["hit@2_sum"], 0.0)
+        self.assertEqual(enz["hit@2_sum"], 1.0)
+        acc = RankingAccumulator((2,), prefix="enz_")
+        acc.add(enz)
+        self.assertIn("enz_hit@2", acc.summary())
+
+    def test_open_set_downweight_reduces_loss(self):
+        scores = torch.tensor([[0.5, 0.49, 0.0]])
+        pos = torch.tensor([[True, False, False]])
+        masked = torch.zeros_like(pos)
+        same = torch.tensor([[False, True, False]])
+        base = main_ranking_loss(scores, pos, masked, tiny_cfg(),
+                                 hard_neg_mask=same)
+        down = main_ranking_loss(
+            scores, pos, masked,
+            tiny_cfg(same_cluster_neg_weight=0.25), hard_neg_mask=same)
+        up = main_ranking_loss(
+            scores, pos, masked, tiny_cfg(hard_negative_weight=2.0),
+            hard_neg_mask=same)
+        self.assertLess(float(down), float(base))
+        self.assertGreater(float(up), float(base))
+        # Mask is built when only downweighting is on (hard weight = 1).
+        rows, ids, emb, clusters = synthetic_rows()
+        cfg = tiny_cfg(same_cluster_neg_weight=0.25)
+        bundle = build_dataset(rows, ids, emb, clusters, cfg)
+        trainer = Trainer(cfg, bundle)
+        qs = bundle.queries["train"]
+        _, _, hard_mask, *_ = trainer._batch_tensors(
+            qs, list(range(len(qs))))
+        self.assertTrue(hard_mask.any())
+
+    def test_pseudo_unseen_step_and_eval_enzyme_keys(self):
+        rows, ids, emb, clusters = synthetic_rows()
+        cfg = tiny_cfg(pseudo_unseen_rate=0.5, train_library="train_only",
+                       primary_metric="enz_hit@100")
+        bundle = build_dataset(rows, ids, emb, clusters, cfg)
+        trainer = Trainer(cfg, bundle)
+        qs = bundle.queries["train"]
+        log = trainer.train_step(qs, list(range(min(4, len(qs)))))
+        self.assertTrue(math.isfinite(log["loss_total"]))
+        val = trainer.evaluate("val")
+        for key in ("hit@100", "enz_hit@100", "enz_hit@10", "enz_mrr",
+                    "enz_median_rank", "enz_positive_coverage"):
+            self.assertIn(key, val)
+        with self.assertRaises(ValueError):
+            tiny_cfg(pseudo_unseen_rate=1.0).validate()
+        with self.assertRaises(ValueError):
+            tiny_cfg(same_cluster_neg_weight=0.0).validate()
+        with self.assertRaises(ValueError):
+            tiny_cfg(primary_metric="bogus").validate()
 
 
 if __name__ == "__main__":
