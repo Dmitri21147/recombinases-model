@@ -426,6 +426,7 @@ class TestUserDecisions20261209(unittest.TestCase):
         self.assertAlmostEqual(float(loss), (ra + rb) / 2, places=6)
         # Default is per_entry; invalid value rejected.
         self.assertEqual(TrainConfig().loss_averaging, "per_entry")
+        self.assertFalse(TrainConfig().dual_gpu)  # dual-T4 opt-in only
         with self.assertRaises(ValueError):
             tiny_cfg(loss_averaging="bogus")
 
@@ -779,6 +780,122 @@ class TestEnzymeLevelAndNextExperiments20261211(unittest.TestCase):
             tiny_cfg(same_cluster_neg_weight=0.0).validate()
         with self.assertRaises(ValueError):
             tiny_cfg(primary_metric="bogus").validate()
+
+    def test_pure_protein_aux_step(self):
+        rows, ids, emb, clusters = synthetic_rows()
+        cfg = tiny_cfg(pure_protein_aux_weight=0.2,
+                       train_library="train_only")
+        bundle = build_dataset(rows, ids, emb, clusters, cfg)
+        trainer = Trainer(cfg, bundle)
+        qs = bundle.queries["train"]
+        log = trainer.train_step(qs, list(range(min(4, len(qs)))))
+        self.assertTrue(math.isfinite(log["loss_total"]))
+        self.assertIn("loss_pure", log)
+        self.assertGreater(log["loss_pure"], 0.0)
+        # Enzyme-level dedup: train library has 3 entries but only 2
+        # unique enzymes (E1 x2, E2 x1) -> 2 pure candidates. Query
+        # attP=A (positive E1, whose pair2 partner attB == A is
+        # shortcut-masked at entry level) keeps E1 positive and unmasked
+        # here: pure protein carries no partner, nothing leaks.
+        cand, pos_pure, masked_pure, hard_pure = \
+            trainer._pure_batch_tensors(qs, list(range(len(qs))),
+                                        train_only=True)
+        self.assertEqual(len(cand), 2)
+        self.assertFalse(bool(masked_pure.any()))
+        row = [i for i, (s, r) in enumerate(zip(qs.seqs, qs.role.tolist()))
+               if s == dna("A") and r == ROLE_P][0]
+        self.assertEqual(int(pos_pure[row].sum()), 1)
+        # Same-cluster negative E2 (cluster c1, like E1) is hard-flagged
+        # only when same-cluster weighting is active.
+        cfg_hard = tiny_cfg(pure_protein_aux_weight=0.2,
+                            train_library="train_only",
+                            hard_negative_weight=2.0)
+        trainer_hard = Trainer(cfg_hard, bundle)
+        _, _, _, hard_pure = trainer_hard._pure_batch_tensors(
+            qs, list(range(len(qs))), train_only=True)
+        self.assertEqual(int(hard_pure[row].sum()), 1)
+        self.assertEqual(int(hard_pure[row][pos_pure[row]].sum()), 0)
+        # Off by default: pure term contributes exactly nothing.
+        cfg_off = tiny_cfg(train_library="train_only")
+        trainer_off = Trainer(cfg_off, bundle)
+        log_off = trainer_off.train_step(qs, list(range(min(4, len(qs)))))
+        self.assertEqual(log_off["loss_pure"], 0.0)
+        with self.assertRaises(ValueError):
+            tiny_cfg(pure_protein_aux_weight=-0.1).validate()
+
+    def test_region_rerank_zero_init_and_step(self):
+        from recombinase_model.model import REGION_BOUNDS, RetrievalModel
+        # Bounds are the preregistered center-aligned 5 regions, covering
+        # the full 50 bp window without gaps.
+        self.assertEqual(REGION_BOUNDS,
+                         ((0, 15), (15, 22), (22, 28), (28, 35), (35, 50)))
+        rows, ids, emb, clusters = synthetic_rows()
+        cfg = tiny_cfg(region_rerank=True, region_dim=64,
+                       train_library="train_only",
+                       hard_negative_weight=1.0,
+                       same_cluster_neg_weight=0.25)
+        bundle = build_dataset(rows, ids, emb, clusters, cfg)
+        trainer = Trainer(cfg, bundle)
+        model = trainer.model
+        # Alpha zero-init: residual is an exact no-op at construction.
+        self.assertEqual(float(model.region_alpha), 0.0)
+        q_regions = torch.randn(3, 5, 64)
+        q_regions = torch.nn.functional.normalize(q_regions, dim=-1)
+        p_regions = torch.nn.functional.normalize(
+            torch.randn(7, 5, 64), dim=-1)
+        residual = model.region_residual(q_regions, p_regions)
+        self.assertEqual(residual.shape, (3, 7))
+        self.assertTrue(bool((residual == 0).all()))
+        pairs = model.region_residual_pairs(q_regions, q_regions)
+        self.assertTrue(bool((pairs == 0).all()))
+        # Nonzero alpha: residual = alpha * sum_i w_i cos, hand-checked.
+        with torch.no_grad():
+            model.region_alpha.fill_(0.3)
+            model.region_w.copy_(torch.tensor([1., 2., 3., 4., 5.]))
+        expected = 0.3 * sum(
+            w * (q_regions[:, i] @ p_regions[:, i].T)
+            for i, w in enumerate([1., 2., 3., 4., 5.]))
+        self.assertTrue(torch.allclose(
+            model.region_residual(q_regions, p_regions), expected,
+            atol=1e-6))
+        with torch.no_grad():
+            model.region_alpha.zero_()
+            model.region_w.fill_(1.0)
+        # Region vectors from encode paths: shapes + unit norm per region.
+        model.eval()
+        with torch.no_grad():
+            q_p, q_b, qr_p, qr_b = model.encode_queries(
+                trainer.encoded_dna[:4])
+            _u, _ep, _eb, rp_entry, rb_entry, drop = model.encode_library(
+                trainer.protein_emb, trainer.entry_enzyme,
+                trainer.partner_attp_enc, trainer.partner_attb_enc,
+                trainer.entry_attp_pos, trainer.entry_attb_pos,
+                partner_dropout=0.0)
+        self.assertEqual(qr_p.shape, (4, 5, 64))
+        self.assertEqual(rp_entry.shape, (bundle.n_entries, 5, 64))
+        self.assertEqual(rb_entry.shape, (bundle.n_entries, 5, 64))
+        self.assertFalse(bool(drop.any()))
+        norms = qr_p.norm(dim=-1)
+        self.assertTrue(torch.allclose(
+            norms, torch.ones_like(norms), atol=1e-5))
+        # Full train step + val eval run and stay finite; alpha is logged
+        # and receives gradient (it is the first thing that can move).
+        qs = bundle.queries["train"]
+        log = trainer.train_step(qs, list(range(min(4, len(qs)))))
+        self.assertTrue(math.isfinite(log["loss_total"]))
+        self.assertIn("region_alpha", log)
+        self.assertEqual(len(log["region_w"]), 5)
+        val = trainer.evaluate("val")
+        self.assertIn("hit@100", val)
+        # Default off: no region modules, anchor encode arity preserved.
+        cfg_off = tiny_cfg()
+        self.assertFalse(cfg_off.region_rerank)
+        model_off = RetrievalModel(cfg_off)
+        self.assertIsNone(model_off.region_p)
+        self.assertEqual(len(model_off.encode_queries(
+            trainer.encoded_dna[:2])), 2)
+        with self.assertRaises(ValueError):
+            tiny_cfg(region_dim=0).validate()
 
 
 if __name__ == "__main__":

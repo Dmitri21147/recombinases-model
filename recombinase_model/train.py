@@ -88,8 +88,33 @@ class Trainer:
         self.entry_enzyme_train = b.entry_enzyme[_te].to(self.device)
         self.entry_attp_pos_train = b.entry_attp_pos[_te].to(self.device)
         self.entry_attb_pos_train = b.entry_attb_pos[_te].to(self.device)
+        # Pure-protein aux candidates (enzyme-level dedup, user decision
+        # 2026-12-11): unique enzymes of the training library (train_only)
+        # or full library, one column per enzyme. Precompute column maps
+        # and same-cluster column lists for mask construction.
+        self._pure_candidates = {}
+        for key, enz_list in (
+                ("train", sorted(set(self.entry_enzyme_train.tolist()))),
+                ("full", sorted(set(b.entry_enzyme.tolist())))):
+            col = {e: i for i, e in enumerate(enz_list)}
+            by_cluster: dict[int, list[int]] = defaultdict(list)
+            for e, c in zip(enz_list,
+                            (self.enzyme_cluster[e] for e in enz_list)):
+                if c >= 0:
+                    by_cluster[c].append(col[e])
+            self._pure_candidates[key] = (
+                torch.tensor(enz_list, dtype=torch.long, device=self.device),
+                col, dict(by_cluster))
 
         self.model = RetrievalModel(cfg).to(self.device)
+        if cfg.dual_gpu and self.device.type == "cuda" \
+                and torch.cuda.device_count() >= 2:
+            # attB CNN+projection on cuda:1, everything else cuda:0.
+            # Partner encoding (~94% step) splits across both T4s.
+            self.model.cnn_b.to("cuda:1")
+            self.model.proj_b.to("cuda:1")
+            if self.model.region_b is not None:
+                self.model.region_b.to("cuda:1")
         # Weight decay only on matrix weights (Conv/Linear weight, ndim>=2);
         # norm weights, biases and scalars (fusion alpha) are not decayed,
         # so their semantics are not pulled toward zero.
@@ -220,6 +245,43 @@ class Trainer:
                 if cell_mask else torch.zeros(0, 4, dtype=torch.bool,
                                                device=self.device))
 
+    def _pure_batch_tensors(self, qs: QuerySet, idx: list[int],
+                            train_only: bool):
+        """Enzyme-level masks for the pure-protein auxiliary loss.
+
+        Candidates are the unique enzymes of the training library
+        (train_only) or full library, one column per enzyme (dedup: an
+        enzyme with k entries appears once). Positives are the query's
+        positive enzymes present among candidates. No shortcut masking:
+        the pure protein vector carries no partner DNA, so an
+        exact-identical partner cannot leak the query into a candidate
+        (the fused-entry shortcut does not exist here); masked is all
+        False. Same-cluster negatives (cluster of any positive enzyme,
+        excluding positives) keep the hard/open-set weighting of the
+        main loss. Returns (candidate_enzymes, pos, masked, hard_neg).
+        """
+        cfg = self.cfg
+        cand_enz, col, by_cluster = self._pure_candidates[
+            "train" if train_only else "full"]
+        n_cand = len(cand_enz)
+        pos_mask = torch.zeros(len(idx), n_cand, dtype=torch.bool)
+        hard_neg = torch.zeros(len(idx), n_cand, dtype=torch.bool)
+        weight_same_cluster = (cfg.hard_negative_weight
+                               * cfg.same_cluster_neg_weight != 1.0)
+        for row, qi in enumerate(idx):
+            pos_cols = [col[e] for e in qs.pos_enzymes[qi] if e in col]
+            if pos_cols:
+                pos_mask[row, pos_cols] = True
+            if weight_same_cluster and self.n_clusters:
+                for e in qs.pos_enzymes[qi]:
+                    c = self.enzyme_cluster[e]
+                    if c >= 0 and c in by_cluster:
+                        hard_neg[row, by_cluster[c]] = True
+                hard_neg[row] &= ~pos_mask[row]
+        masked = torch.zeros(len(idx), n_cand, dtype=torch.bool)
+        return (cand_enz, pos_mask.to(self.device),
+                masked.to(self.device), hard_neg.to(self.device))
+
     def _sample_uniformity(self, u_enz: torch.Tensor) -> torch.Tensor:
         """Uniformity sample: distinct enzymes, sampled WITHOUT replacement.
 
@@ -292,14 +354,46 @@ class Trainer:
                 self.entry_enzyme_train, self.entry_attp_pos_train,
                 self.entry_attb_pos_train)
         with self._autocast():
-            u_enz, e_p, e_b = self.model.encode_library(
-                self.protein_emb, entry_enzyme,
-                self.partner_attp_enc, self.partner_attb_enc,
-                attp_pos, attb_pos,
-                partner_dropout=cfg.partner_dropout, generator=self.dropout_gen)
-            q_p, q_b = self.model.encode_queries(query_enc)
+            if cfg.region_rerank:
+                u_enz, e_p, e_b, rp_entry, rb_entry, drop = \
+                    self.model.encode_library(
+                        self.protein_emb, entry_enzyme,
+                        self.partner_attp_enc, self.partner_attb_enc,
+                        attp_pos, attb_pos,
+                        partner_dropout=cfg.partner_dropout,
+                        generator=self.dropout_gen)
+                q_p, q_b, qr_p, qr_b = self.model.encode_queries(query_enc)
+            else:
+                u_enz, e_p, e_b = self.model.encode_library(
+                    self.protein_emb, entry_enzyme,
+                    self.partner_attp_enc, self.partner_attb_enc,
+                    attp_pos, attb_pos,
+                    partner_dropout=cfg.partner_dropout,
+                    generator=self.dropout_gen)
+                q_p, q_b = self.model.encode_queries(query_enc)
             s_p = (q_p @ e_p.T).float()
             s_b = (q_b @ e_b.T).float()
+            residual_four = None
+            if cfg.region_rerank:
+                # Full-library region residual on both role hypotheses:
+                # attP query vs attB partner regions, attB query vs attP
+                # partner regions. Partner-dropout entries: zero residual
+                # (pure-protein rows carry no partner information).
+                keep = (~drop).float()[None, :]
+                s_p = s_p + self.model.region_residual(qr_p, rb_entry) * keep
+                s_b = s_b + self.model.region_residual(qr_b, rp_entry) * keep
+                if len(pair_q):
+                    pair_keep = (~drop[pair_e]).float()
+                    residual_four = torch.stack([
+                        self.model.region_residual_pairs(
+                            qr_p[pair_q], rb_entry[pair_e]),
+                        self.model.region_residual_pairs(
+                            qr_p[pair_q], rp_entry[pair_e]),
+                        self.model.region_residual_pairs(
+                            qr_b[pair_q], rb_entry[pair_e]),
+                        self.model.region_residual_pairs(
+                            qr_b[pair_q], rp_entry[pair_e]),
+                    ], dim=-1) * pair_keep[:, None]
             s_correct = torch.where((roles == ROLE_P)[:, None], s_p, s_b)
             if cfg.pseudo_unseen_rate > 0:
                 # Pseudo-unseen masking: selected queries score their
@@ -316,8 +410,28 @@ class Trainer:
             losses = {}
             losses["main"] = main_ranking_loss(
                 s_correct, pos_mask, masked, cfg, hard_neg_mask=hard_neg)
+            if cfg.pure_protein_aux_weight > 0:
+                # Pure-protein aux, ENZYME-level dedup (user decision
+                # 2026-12-11): correct-role query vs pre-fusion protein
+                # vector of each unique library enzyme (one candidate
+                # per enzyme). Same loss form/averaging and same-cluster
+                # weighting as main; no shortcut masking (no partner in
+                # the candidate vector, so nothing can leak). See
+                # _pure_batch_tensors and config.
+                cand_enz, pos_pure, masked_pure, hard_pure = \
+                    self._pure_batch_tensors(
+                        qs, idx, train_only=subset is not None)
+                q_correct = torch.where((roles == ROLE_P)[:, None],
+                                        q_p, q_b)
+                s_pure = (q_correct @ u_enz[cand_enz].T).float()
+                losses["pure"] = main_ranking_loss(
+                    s_pure, pos_pure, masked_pure, cfg,
+                    hard_neg_mask=hard_pure)
+            else:
+                losses["pure"] = u_enz.sum() * 0.0
             losses["role"] = role_loss(q_p, q_b, e_p, e_b, pair_q, pair_e,
-                                       pair_role, cell_mask, cfg)
+                                       pair_role, cell_mask, cfg,
+                                       residual_four=residual_four)
             losses["uni"] = uniformity_loss(self._sample_uniformity(u_enz)) \
                 if cfg.w_uni > 0 else u_enz.sum() * 0.0
             if cfg.w_clu > 0:
@@ -327,14 +441,16 @@ class Trainer:
             else:
                 losses["clu"] = u_enz.sum() * 0.0
             total = (cfg.w_main * losses["main"] + cfg.w_role * losses["role"]
-                     + cfg.w_uni * losses["uni"] + cfg.w_clu * losses["clu"])
+                     + cfg.w_uni * losses["uni"] + cfg.w_clu * losses["clu"]
+                     + cfg.pure_protein_aux_weight * losses["pure"])
         # Per-loss gradient share on logging steps (hard-negative weighting
         # has no normalization, so monitor main-loss gradient share).
         next_step = self._step_count + 1
         grad_shares = {}
         if next_step % cfg.log_every_steps == 0:
             weights = {"main": cfg.w_main, "role": cfg.w_role,
-                       "uni": cfg.w_uni, "clu": cfg.w_clu}
+                       "uni": cfg.w_uni, "clu": cfg.w_clu,
+                       "pure": cfg.pure_protein_aux_weight}
             params = [p for p in self.model.parameters() if p.requires_grad]
             norms = {}
             for name, loss in losses.items():
@@ -368,10 +484,15 @@ class Trainer:
         if self._step_count < self.total_steps:
             self.scheduler.step()
         self._step_count += 1
-        return {"loss_total": float(total.detach()),
-                **{f"loss_{k}": float(v.detach()) for k, v in losses.items()},
-                "grad_norms": grad_norms, "grad_shares": grad_shares,
-                "lr": self.scheduler.get_last_lr()[0]}
+        out = {"loss_total": float(total.detach()),
+               **{f"loss_{k}": float(v.detach()) for k, v in losses.items()},
+               "grad_norms": grad_norms, "grad_shares": grad_shares,
+               "lr": self.scheduler.get_last_lr()[0]}
+        if cfg.region_rerank:
+            out["region_alpha"] = float(self.model.region_alpha.detach())
+            out["region_w"] = [float(x) for x in
+                               self.model.region_w.detach().cpu()]
+        return out
 
     # ------------------------------------------------------------------ eval
     @torch.no_grad()
@@ -383,11 +504,19 @@ class Trainer:
         self.model.eval()
         qs = b.queries[split]
         with self._autocast():
-            u_enz, e_p, e_b = self.model.encode_library(
-                self.protein_emb, self.entry_enzyme,
-                self.partner_attp_enc, self.partner_attb_enc,
-                self.entry_attp_pos, self.entry_attb_pos,
-                partner_dropout=0.0)
+            if cfg.region_rerank:
+                u_enz, e_p, e_b, rp_entry, rb_entry, _drop = \
+                    self.model.encode_library(
+                        self.protein_emb, self.entry_enzyme,
+                        self.partner_attp_enc, self.partner_attb_enc,
+                        self.entry_attp_pos, self.entry_attb_pos,
+                        partner_dropout=0.0)
+            else:
+                u_enz, e_p, e_b = self.model.encode_library(
+                    self.protein_emb, self.entry_enzyme,
+                    self.partner_attp_enc, self.partner_attb_enc,
+                    self.entry_attp_pos, self.entry_attb_pos,
+                    partner_dropout=0.0)
         acc = RankingAccumulator(cfg.ks)
         enz_acc = RankingAccumulator(cfg.ks, prefix="enz_")
         max_p_all, max_b_all, hit100, topk_enz, has_pos_all = [], [], [], [], []
@@ -398,9 +527,16 @@ class Trainer:
             pos_mask, masked, *_ = self._batch_tensors(qs, idx)
             query_enc = self.encoded_dna[qs.seq_idx[idx].to(self.device)]
             with self._autocast():
-                q_p, q_b = self.model.encode_queries(query_enc)
+                if cfg.region_rerank:
+                    q_p, q_b, qr_p, qr_b = \
+                        self.model.encode_queries(query_enc)
+                else:
+                    q_p, q_b = self.model.encode_queries(query_enc)
                 s_p = (q_p @ e_p.T).float()
                 s_b = (q_b @ e_b.T).float()
+                if cfg.region_rerank:
+                    s_p = s_p + self.model.region_residual(qr_p, rb_entry)
+                    s_b = s_b + self.model.region_residual(qr_b, rp_entry)
             roles = qs.role[idx].to(self.device)
             s_correct = torch.where((roles == ROLE_P)[:, None], s_p, s_b)
             acc.add(ranking_metrics(s_correct, pos_mask, masked, cfg.ks))
@@ -767,6 +903,9 @@ class Trainer:
                       "train_loss": float(np.mean(
                           [l["loss_total"] for l in epoch_logs])),
                       "epoch_seconds": time.time() - t0,
+                      **({"region_alpha": epoch_logs[-1]["region_alpha"],
+                          "region_w": epoch_logs[-1]["region_w"]}
+                         if cfg.region_rerank and epoch_logs else {}),
                       "curriculum": curr_stats,
                       "grad_shares_mean": {
                           k: float(np.mean([l["grad_shares"][k]

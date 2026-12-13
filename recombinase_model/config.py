@@ -94,6 +94,38 @@ class TrainConfig:
     # main loss only, simulating an unseen enzyme with no known partner.
     # Negatives stay fused; role loss unchanged. 0.0 = off; planned 0.5.
     pseudo_unseen_rate: float = 0.0
+    # Pure-protein auxiliary loss (old V3 evidence 2026-12-11: full-library
+    # pure-protein ranking aux at weight 0.2, unseen hit@100 +0.23pp; the
+    # old library held one vector per enzyme). ENZYME-LEVEL dedup (user
+    # decision 2026-12-11): correct-role query scored against the
+    # pre-fusion protein vector of each UNIQUE enzyme in the training
+    # library (one candidate per enzyme, however many entries it has), so
+    # multi-partner enzymes are not weighted by partner count and the aux
+    # matches enzyme-level deployment ranking. Positives = positive
+    # enzyme(s); same-cluster negatives keep the hard/open-set weighting;
+    # same main-loss form and averaging (per_entry now = per positive
+    # enzyme). Shortcut masking does NOT apply: the pure protein vector
+    # contains no partner DNA, so an exact-identical partner cannot leak
+    # the query into the candidate (unlike fused entries); no candidate
+    # is masked. No role-loss counterpart.
+    # 0.0 = off; planned experiment 0.2 vs C2-chosen baseline.
+    pure_protein_aux_weight: float = 0.0
+    # Full-library region rerank residual (design 2026-12-12, user
+    # approved 2026-12-13): query and partner DNA per-base CNN tokens are
+    # mean-pooled over 5 center-aligned regions
+    # [0-14]/[15-21]/[22-27 core]/[28-34]/[35-49], each region projected
+    # by its own role-specific head to region_dim and L2-normalized.
+    # Residual = alpha * sum_i w_i * cos(q_i, p_i), alpha zero-init so
+    # the branch starts as an exact no-op on the anchor config; w_i
+    # learnable (init 1). The residual is added to the FULL-library
+    # cosine scores of both role hypotheses (main loss, same masks and
+    # open-set weighting) and to all four role-loss cells (wrong-partner
+    # cells included). Partner-dropout entries get zero residual (no
+    # partner information, symmetric with pure-protein fusion). No
+    # candidate truncation anywhere. False = off (anchor behavior,
+    # bit-identical module construction order for existing weights).
+    region_rerank: bool = False
+    region_dim: int = 64
     # Curriculum by query difficulty (1 - nearest other-train DNA identity,
     # same role): epochs 1..easy_epochs sample (with replacement, same
     # steps/epoch) from easiest easy_quantile fraction; next relax_epochs
@@ -146,6 +178,7 @@ class TrainConfig:
     init_from: str = ""                # weights-only init; fresh opt/schedule
     export_per_query: bool = True      # val per-query npz each eval
     device: str = ""                   # empty = cuda if available else cpu
+    dual_gpu: bool = False             # split attP/attB CNNs across cuda:0/cuda:1
 
     def validate(self) -> "TrainConfig":
         checks = [
@@ -178,6 +211,10 @@ class TrainConfig:
             raise ValueError("same_cluster_neg_weight must be > 0")
         if not 0.0 <= self.pseudo_unseen_rate < 1.0:
             raise ValueError("pseudo_unseen_rate must be in [0,1)")
+        if self.pure_protein_aux_weight < 0.0:
+            raise ValueError("pure_protein_aux_weight must be >= 0")
+        if self.region_dim < 1:
+            raise ValueError("region_dim must be >= 1")
         if self.enzyme_aggregation not in ("lme", "max"):
             raise ValueError("enzyme_aggregation must be lme or max")
         if self.enzyme_agg_tau <= 0:

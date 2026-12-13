@@ -86,7 +86,8 @@ def role_loss(q_p: torch.Tensor, q_b: torch.Tensor,
               e_p: torch.Tensor, e_b: torch.Tensor,
               pair_query: torch.Tensor, pair_entry: torch.Tensor,
               pair_role: torch.Tensor, cell_mask: torch.Tensor,
-              cfg: TrainConfig) -> torch.Tensor:
+              cfg: TrainConfig,
+              residual_four: torch.Tensor | None = None) -> torch.Tensor:
     """2x2 role loss over positive (query, entry) pairs.
 
     Four scores per pair, cell order:
@@ -98,6 +99,10 @@ def role_loss(q_p: torch.Tensor, q_b: torch.Tensor,
     Pairs whose correct cell is masked are skipped. Averaging follows
     cfg.loss_averaging: per_entry = mean over positive rows; per_query =
     mean within each query first, then mean over queries.
+    residual_four [n_pairs, 4] (region rerank): per-cell residual added
+    to the four scores before masking/softmax, wrong-partner cells
+    included, so the role decision sees the same score definition as
+    the main ranking.
     """
     if len(pair_query) == 0:
         return q_p.sum() * 0.0
@@ -107,6 +112,8 @@ def role_loss(q_p: torch.Tensor, q_b: torch.Tensor,
         (qp * ep).sum(-1), (qp * eb).sum(-1),
         (qb * ep).sum(-1), (qb * eb).sum(-1),
     ], dim=-1).float()
+    if residual_four is not None:
+        four = four + residual_four.float()
     target = torch.where(pair_role == ROLE_P, 0, 3)
     correct_masked = cell_mask.gather(1, target[:, None]).squeeze(1)
     keep = ~correct_masked

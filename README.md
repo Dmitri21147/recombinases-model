@@ -97,5 +97,26 @@ collapse (12.36%), deferred. See
 and [docs/old_repo_improvement_plan_2026-12-11.md](docs/old_repo_improvement_plan_2026-12-11.md).
 
 Prepared switches (default off): `same_cluster_neg_weight` (open-set
-negative downweighting), `pseudo_unseen_rate` (pseudo-unseen masking).
+negative downweighting), `pseudo_unseen_rate` (pseudo-unseen masking),
+`pure_protein_aux_weight` (pure-protein auxiliary ranking loss, planned
+0.2; ENZYME-level dedup per user decision 2026-12-11: one candidate per
+unique library enzyme, positives = positive enzymes, same-cluster
+weighting and loss form/averaging as main, no shortcut masking since the
+pure protein vector contains no partner DNA, no role counterpart).
 39 CPU tests pass; Kaggle CPU smoke validated.
+
+## Update 2026-12-13: region rerank is the new baseline
+
+Single-factor chain vs C1: C2 (w_uni=w_clu=0.1) NO-GO 46.82%;
+open-set downweighting GO 50.18% (role 80.05%); pseudo-unseen NO-GO
+42.72%; pure-protein aux small + 49.45% (visible up, unseen down).
+Dual-GPU (`dual_gpu`) equivalence passed, 1.54x speedup.
+
+Full-library five-region residual rerank (`region_rerank`, alpha
+zero-init, on open-set config): val hit@1/10/100 4.28/20.87/**64.69%**,
+MRR 0.100, enzyme hit@100 67.07%, unseen 57.43%, PASTE 53.41%;
+role 75.70% (warning line, not hard gate). Alpha learned -0.406:
+query-partner region dissimilarity signals compatibility.
+w_role=2.0 NO-GO (61.63%). See
+[docs/experiments_20261213.md](docs/experiments_20261213.md).
+41 CPU tests pass.
