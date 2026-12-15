@@ -105,7 +105,18 @@ weighting and loss form/averaging as main, no shortcut masking since the
 pure protein vector contains no partner DNA, no role counterpart).
 39 CPU tests pass; Kaggle CPU smoke validated.
 
-## Update 2026-12-13: region rerank is the new baseline
+## Update 2026-12-14: annealed region rerank is the new baseline
+
+Annealing ablation (epochs 50->32, early-stop patience 0, so cosine
+annealing completes within the epoch 20-31 plateau instead of being
+cut by early stopping): val hit@1/10/100 **5.39/21.79/65.91%**,
+MRR 0.1121, enzyme hit@10/100 23.50/68.97%, role 77.78%,
+last-5-epoch mean hit@100 65.14% — GO vs the 64.69% region-rerank
+baseline, not just selection noise. Region rerank + pure-protein
+aux stacking: 64.87%, not adopted. See
+[docs/experiments_20261214.md](docs/experiments_20261214.md).
+
+## Update 2026-12-13: region rerank
 
 Single-factor chain vs C1: C2 (w_uni=w_clu=0.1) NO-GO 46.82%;
 open-set downweighting GO 50.18% (role 80.05%); pseudo-unseen NO-GO
